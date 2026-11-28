@@ -340,8 +340,14 @@ class Worker(threading.Thread):
             ctx.detail(cfg.model)
             try:
                 params = dict(job.params)
+
+                def on_attempt(n: int) -> None:
+                    ctx.check_cancel()
+                    ctx.detail(f"{cfg.model}, retry {n}/{len(pe.RETRY_DELAYS)}" if n else cfg.model)
+
                 ctx.run_abandonable(lambda on_prompt: pe.enhance_job(
-                    cfg, job.mode, params, ctx.input, transport=self.llm_transport, on_prompt=on_prompt))
+                    cfg, job.mode, params, ctx.input, transport=self.llm_transport, on_prompt=on_prompt,
+                    on_attempt=on_attempt))
                 job.params.update(params)
                 job.params["enhance_status"] = (f"written by {cfg.model}" if empty else f"enhanced by {cfg.model}")
             except pe.EnhanceError as e:

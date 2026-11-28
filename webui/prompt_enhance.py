@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,6 +23,7 @@ import httpx
 log = logging.getLogger("webui")
 
 TIMEOUT = httpx.Timeout(180.0, connect=10.0)
+RETRY_DELAYS = (1.0, 2.0, 4.0)  # seconds before each retry of a failed request
 MAX_IMAGE_SIDE = 1024
 MAX_AUDIO_SECONDS = 60
 
@@ -65,6 +67,10 @@ _MODE_GUIDE = {
 
 class EnhanceError(Exception):
     pass
+
+
+class _Retryable(EnhanceError):
+    """A failure that may go away: a dropped connection, a busy server or an unusable reply."""
 
 
 @dataclass
@@ -170,8 +176,13 @@ def clean(text: str) -> str:
 
 
 def enhance(cfg: LLMConfig, mode: str, prompt: str, attachments: list[tuple[str, dict]] | None = None,
-            context: list[str] | None = None, transport: httpx.BaseTransport | None = None) -> str:
-    """Return the rewritten prompt. ``attachments`` are (caption, content part) pairs."""
+            context: list[str] | None = None, transport: httpx.BaseTransport | None = None,
+            on_attempt=None) -> str:
+    """Return the rewritten prompt. ``attachments`` are (caption, content part) pairs.
+
+    Failures that may go away are retried. ``on_attempt(n)`` is called before each request, n being 0
+    for the first; raising from it stops the retries.
+    """
     if not cfg.configured:
         raise EnhanceError("No LLM is set up (Settings)")
     system = _COMMON + "\n\n" + _MODE_GUIDE.get(mode, _MODE_GUIDE["t2v"])
@@ -192,19 +203,36 @@ def enhance(cfg: LLMConfig, mode: str, prompt: str, attachments: list[tuple[str,
     content: str | list[dict] = text if len(parts) == 1 else parts
     body = {"model": cfg.model, "temperature": 0.7,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]}
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        if on_attempt:
+            on_attempt(attempt)
+        try:
+            return _request(cfg, body, transport)
+        except _Retryable as e:
+            if attempt == len(RETRY_DELAYS):
+                raise EnhanceError(f"{e} (after {attempt} retries)") from e
+            log.warning("LLM request failed, retrying in %.0f s: %s", RETRY_DELAYS[attempt], e)
+            time.sleep(RETRY_DELAYS[attempt])
+    raise AssertionError("unreachable")
+
+
+def _request(cfg: LLMConfig, body: dict, transport: httpx.BaseTransport | None) -> str:
     try:
         with httpx.Client(timeout=TIMEOUT, transport=transport) as c:
             r = c.post(f"{cfg.url}/chat/completions", json=body, headers=cfg.headers())
-    except httpx.HTTPError as e:
+    except (httpx.ReadTimeout, httpx.UnsupportedProtocol) as e:  # a stuck server or a bad URL: don't repeat it
         raise EnhanceError(f"Could not reach the LLM at {cfg.url}: {e}") from e
+    except httpx.HTTPError as e:
+        raise _Retryable(f"Could not reach the LLM at {cfg.url}: {e}") from e
     if r.status_code != 200:
-        raise EnhanceError(f"The LLM returned {r.status_code}: {_error_text(r)}")
+        kind = _Retryable if r.status_code in (408, 429) or r.status_code >= 500 else EnhanceError
+        raise kind(f"The LLM returned {r.status_code}: {_error_text(r)}")
     try:
         out = clean(r.json()["choices"][0]["message"]["content"])
     except (ValueError, KeyError, IndexError, TypeError) as e:
-        raise EnhanceError("The LLM's reply was not a chat completion") from e
+        raise _Retryable("The LLM's reply was not a chat completion") from e
     if not out:
-        raise EnhanceError("The LLM returned an empty prompt")
+        raise _Retryable("The LLM returned an empty prompt")
     return out
 
 
@@ -232,10 +260,11 @@ def attachments_for(mode: str, params: dict, input_path) -> list[tuple[str, dict
 
 
 def enhance_job(cfg: LLMConfig, mode: str, params: dict, input_path,
-                transport: httpx.BaseTransport | None = None, on_prompt=None) -> None:
+                transport: httpx.BaseTransport | None = None, on_prompt=None, on_attempt=None) -> None:
     """Rewrite the job's prompt(s) in place, keeping the originals. Raises EnhanceError.
 
-    ``on_prompt(done, total)`` is called as each prompt of an interactive job is finished.
+    ``on_prompt(done, total)`` is called as each prompt of an interactive job is finished, and
+    ``on_attempt`` as in ``enhance``.
     """
     attachments = attachments_for(mode, params, input_path)
     if mode == "interactive":
@@ -244,11 +273,13 @@ def enhance_job(cfg: LLMConfig, mode: str, params: dict, input_path,
         report = on_prompt if on_prompt and len(originals) > 1 else lambda n, total: None
         report(0, len(originals))
         for p in originals:
-            done.append(enhance(cfg, mode, p, attachments, context=done, transport=transport))
+            done.append(enhance(cfg, mode, p, attachments, context=done, transport=transport,
+                                on_attempt=on_attempt))
             report(len(done), len(originals))
         params["original_prompt_list"] = originals
         params["prompt_list"] = done
         params["prompts"] = "\n".join(done)
     else:
         params["original_prompt"] = params["prompt"]
-        params["prompt"] = enhance(cfg, mode, params["prompt"], attachments, transport=transport)
+        params["prompt"] = enhance(cfg, mode, params["prompt"], attachments, transport=transport,
+                                   on_attempt=on_attempt)

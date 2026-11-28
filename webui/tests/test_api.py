@@ -749,3 +749,63 @@ def test_cancel_while_encoding_keeps_the_previous_video(tmp_path):
         with interruptible(flag.is_set):
             save_mp4(frames, out, 25)
     assert out.read_bytes() == b"earlier" and list(tmp_path.iterdir()) == [out]
+
+
+def _llm(replies, calls):
+    """A fake LLM that gives each reply in turn, repeating the last one."""
+    import httpx
+
+    def handler(request):
+        reply = replies[min(len(calls), len(replies) - 1)]
+        calls.append(reply)
+        if isinstance(reply, type):
+            raise reply("boom")
+        if isinstance(reply, int):
+            return httpx.Response(reply, json={"error": {"message": "no"}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": reply}}]})
+
+    return httpx.MockTransport(handler)
+
+
+def test_llm_failures_are_retried(monkeypatch):
+    import httpx
+
+    from webui import prompt_enhance as pe
+
+    monkeypatch.setattr(pe, "RETRY_DELAYS", (0, 0, 0))
+    cfg = pe.LLMConfig("http://llm.local/v1", "m")
+
+    def run(*replies):
+        calls, attempts = [], []
+        try:
+            out = pe.enhance(cfg, "t2v", "x", transport=_llm(replies, calls), on_attempt=attempts.append)
+        except pe.EnhanceError as e:
+            out = e
+        assert attempts == list(range(len(calls)))
+        return out, len(calls)
+
+    assert run(503, httpx.ConnectError, "", "good") == ("good", 4)
+    assert run(429, "good") == ("good", 2)
+    out, n = run(500)
+    assert n == 4 and "500" in str(out) and "after 3 retries" in str(out)
+    for final in (401, 404, httpx.ReadTimeout):
+        out, n = run(final, "good")
+        assert isinstance(out, pe.EnhanceError) and n == 1
+
+
+def test_cancel_stops_the_retries(tmp_path, monkeypatch):
+    from webui import prompt_enhance as pe
+
+    monkeypatch.setattr(pe, "RETRY_DELAYS", (0.5, 0.5, 0.5))
+    client, _, worker = make(tmp_path)
+    client.post("/api/settings", json={"llm_url": "http://llm.local/v1", "llm_model": "m"})
+    calls = []
+    worker.llm_transport = _llm([503], calls)
+    job = post(client, "t2v", {"prompt": "x", "enhance_prompt": True}).json()
+    end = time.time() + 5
+    while not calls and time.time() < end:
+        time.sleep(0.01)
+    client.post(f"/api/jobs/{job['id']}/cancel")
+    assert wait(client, job["id"], timeout=2)["status"] == "cancelled"
+    time.sleep(1.2)
+    assert len(calls) == 1

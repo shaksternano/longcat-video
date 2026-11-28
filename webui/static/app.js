@@ -168,15 +168,14 @@ async function updateEstimate() {
   else if (mode.id === "long" && r.segments) length = `${r.segments} clips, ${fmtDuration((93 + 80 * (r.segments - 1)) / 15)} of video`;
   const lengthEl = length ? el("span", { class: "est-detail", text: length }) : null;
   if (r.seconds == null) {
-    box.replaceChildren(...[lengthEl, el("span", { text: (r.note || "No earlier runs with these settings yet, so no time estimate. This run will be timed.")
-      + (!r.note && r.load_seconds != null ? ` Loading the model takes ~${fmtDuration(r.load_seconds)}.` : "") })].filter(Boolean));
+    box.replaceChildren(...[lengthEl, el("span", { text: r.note || "No time estimate." })].filter(Boolean));
     return;
   }
   const parts = [`~${fmtDuration(r.seconds)}`];
   if (r.load_seconds != null) parts.push(`including ~${fmtDuration(r.load_seconds)} to load the model`);
   const detail = length ? [length] : [];
   if (r.queue_wait) detail.push(`starts in ~${fmtDuration(r.queue_wait)} after the current queue`);
-  detail.push(`based on ${r.runs} earlier run${r.runs === 1 ? "" : "s"}`);
+  if (!r.unknown_stages.length) detail.push(`based on ${r.runs} earlier run${r.runs === 1 ? "" : "s"}`);
   box.replaceChildren(el("span", { class: "est-main" }, "Estimated time: ", el("b", { text: parts.join(", ") })),
     el("span", { class: "est-detail", text: detail.join(" · ") }));
 }
@@ -553,10 +552,8 @@ function updateActiveCard(card, job) {
   if (job.status === "running") {
     const parts = [`${Math.round(frac * 100)}%`];
     if (job.stage_eta_seconds >= 1) parts.push(`stage: ~${fmtDuration(job.stage_eta_seconds)} left`);
-    else if (!pr.steps && job.stage_elapsed_seconds != null) {
-      parts.push(`stage: ${fmtDuration(job.stage_elapsed_seconds)} so far` + (job.stage_eta_seconds != null ? ", almost done" : ""));
-    }
-    parts.push(job.eta_seconds != null ? `total: ~${fmtDuration(job.eta_seconds)} left` : "total: estimating…");
+    else if (job.stage_elapsed_seconds != null) parts.push(`stage: ${fmtDuration(job.stage_elapsed_seconds)} so far, finishing`);
+    if (job.eta_seconds != null) parts.push(`total: ~${fmtDuration(job.eta_seconds)} left`);
     eta = parts.join(" · ");
   }
   $(".eta", card).textContent = eta;

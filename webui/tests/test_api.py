@@ -252,19 +252,19 @@ def estimate(client, mode, params):
 def test_estimate_before_start_uses_earlier_runs(tmp_path):
     client, store, _ = make(tmp_path, delay=0.02)
     first = estimate(client, "t2v", {"prompt": "x"})
-    assert first["seconds"] is None and "Load model" in first["unknown_stages"]
+    assert first["seconds"] > 0 and "Load model" in first["unknown_stages"]
 
     wait(client, post(client, "t2v", {"prompt": "x"}).json()["id"])
     again = estimate(client, "t2v", {"prompt": "y"})
-    assert again["seconds"] is not None and again["seconds"] > 0
+    assert again["seconds"] > 0 and not again["unknown_stages"]
     assert again["runs"] == 1
     assert again["includes_load"] is False  # the base model is still loaded
     assert (tmp_path / "timings.json").is_file()
 
     # Different settings have their own timings: no 720p refine has run yet.
-    assert estimate(client, "t2v", {"prompt": "y", "use_refine": True})["seconds"] is None
+    assert estimate(client, "t2v", {"prompt": "y", "use_refine": True})["unknown_stages"] == ["Refine to 720p"]
     # The avatar model was never loaded or timed.
-    assert estimate(client, "avatar_single", {"prompt": "y", "stage_1": "at2v", "length_mode": "segments"})["seconds"] is None
+    assert estimate(client, "avatar_single", {"prompt": "y", "stage_1": "at2v", "length_mode": "segments"})["unknown_stages"]
     # Fewer steps means a shorter estimate for the same kind of stage.
     short = estimate(client, "t2v", {"prompt": "y", "distill_steps": 2})["seconds"]
     assert short < again["seconds"]
@@ -552,26 +552,30 @@ def test_model_loading_is_estimated(tmp_path):
     t = Timings(tmp_path / "t.json")
     p = {"width": 832, "height": 480, "use_distill": True}
     prog = {"plan": plan("t2v", p), "stage": 0, "stage_started": 100.0}
-    assert running_estimate(prog, t, now=110.0) == (None, None)  # nothing was ever loaded
+    # Nothing was ever timed: rough defaults.
+    assert running_estimate(prog, t, now=110.0) == (pytest.approx(30), pytest.approx(30 + 16 * 50 + 50))
 
     t.record("load:base", duration=60, steps=0, sec_per_step=None)
-    assert running_estimate(prog, t, now=110.0) == (pytest.approx(50), None)  # generation is still untimed
+    assert running_estimate(prog, t, now=110.0)[0] == pytest.approx(50)
     t.record(prog["plan"][1]["kind"], duration=170, steps=16, sec_per_step=10, planned_steps=16)
     assert running_estimate(prog, t, now=110.0) == (pytest.approx(50), pytest.approx(220))
     assert running_estimate(prog, t, now=110.0, skip_load=True) == (0.0, pytest.approx(170))
 
-    # Avatar checkpoints are timed separately; one never loaded borrows the known load times.
+    # Avatar checkpoints are timed separately; one never loaded is scaled by the known load times.
     v16 = {"model_version": "avatar-v1.6"}
     assert load_kind("avatar_single", v16) == "load:avatar-v1.6"
     assert load_kind("avatar_single", {**v16, "use_int8": True}) == "load:avatar-v1.6:int8"
-    assert t.stage("load:avatar-v1.6", 0) == pytest.approx(60)
+    assert t.stage("load:avatar-v1.6", 0) == pytest.approx(240 * 60 / 40)
+    # Untimed generation is scaled by the speed of the kinds that did run.
+    assert t.lookup("vc:480p:distill")["sps"] == pytest.approx(10)
+    assert t.lookup("t2v:832x480:cfg")["sps"] == pytest.approx(20)
 
 
 def test_form_estimate_breaks_out_loading(tmp_path):
     client, _, worker = make(tmp_path)
     worker.timings.record("load:base", 60, 0, None)
     e = estimate(client, "t2v", {})
-    assert e["seconds"] is None and e["load_seconds"] == pytest.approx(60)
+    assert e["seconds"] > 60 and e["load_seconds"] == pytest.approx(60)
     assert e["unknown_stages"] == ["Generate 832x480 (fast)"]
     worker.timings.record("t2v:832x480:distill", 170, 16, 10, 16)
     e = estimate(client, "t2v", {})
@@ -617,3 +621,131 @@ def test_interrupt_spares_cleanup_code():
                 state["cancel"] = True
                 work()
     assert state["cleaned"]
+
+
+def test_every_planned_stage_has_an_estimate(tmp_path):
+    from webui.estimate import Timings, running_estimate
+    from webui.plans import plan
+
+    t = Timings(tmp_path / "t.json")
+    avatar = {"model_version": "avatar-v1.6", "num_segments": 3, "enhance_prompt": True}
+    base = {"width": 832, "height": 480, "resolution": "720p", "use_refine": True, "enhance_prompt": True,
+            "num_segments": 2, "prompt_list": ["a", "b"]}
+    for mode in ("t2v", "i2v", "vc", "long", "interactive", "avatar_single", "avatar_multi"):
+        stages = plan(mode, avatar if mode.startswith("avatar") else base)
+        for i, s in enumerate(stages):
+            stage_left, total = running_estimate({"plan": stages, "stage": i, "stage_started": 100.0}, t, now=101.0)
+            assert stage_left > 0 and total >= stage_left, (mode, s)
+
+
+def test_time_left_counts_down_within_a_step(tmp_path):
+    from webui.estimate import Timings, running_estimate
+
+    t = Timings(tmp_path / "t.json")
+    t.record("k", 120, 10, 10, 10)  # 10 s per step and 20 s around them
+    p = {"plan": [{"label": "x", "kind": "k", "steps": 10}], "stage": 0, "stage_started": 0.0,
+         "step": 4, "steps": 10, "sec_per_step": 10.0, "step_at": 1000.0}
+    assert running_estimate(p, t, now=1000.0)[0] == pytest.approx(70)
+    assert running_estimate(p, t, now=1007.0)[0] == pytest.approx(63)
+    assert running_estimate({**p, "step": 10}, t, now=1004.0)[0] == pytest.approx(6)
+
+
+def test_audio_stages_follow_the_uploaded_files(tmp_path):
+    client, _, worker = make(tmp_path)
+    r = post(client, "avatar_multi", {"prompt": "x", "length_mode": "segments", "num_segments": 1},
+             {"image": ("a.png", PNG, "image/png"), "audio2": ("b.wav", wav(6), "audio/wav")}).json()
+    assert r["params"]["audio_durations"] == {"audio2": pytest.approx(6, abs=0.01)}
+    from webui.plans import plan
+
+    labels = [s["label"] for s in plan("avatar_multi", r["params"])]
+    assert "Separate vocals (person 2)" in labels and "Separate vocals (person 1)" not in labels
+    assert "Encode audio" in labels
+
+
+def test_vocal_chunks_match_the_separator():
+    from webui.plans import _VOCAL_CHUNK, _VOCAL_STRIDE, _VOCAL_TRIM, vocal_chunks
+
+    for seconds, wanted in ((3, 4.7), (10, 4.7), (81.95, 82.0), (300, 20)):
+        n = min(int(seconds * 44100), -int(-wanted * 44100 // 1) + _VOCAL_CHUNK)
+        gen = _VOCAL_CHUNK - 2 * _VOCAL_TRIM
+        pad = gen + _VOCAL_TRIM - n % gen
+        assert vocal_chunks(seconds, wanted) == len(range(0, n + _VOCAL_TRIM + pad, _VOCAL_STRIDE))
+
+
+def test_cancel_while_waiting_for_the_llm(tmp_path):
+    import httpx
+
+    client, _, worker = make(tmp_path)
+    client.post("/api/settings", json={"llm_url": "http://llm.local/v1", "llm_model": "m"})
+
+    def slow(request):
+        time.sleep(6)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "late"}}]})
+
+    worker.llm_transport = httpx.MockTransport(slow)
+    job = post(client, "t2v", {"prompt": "x", "enhance_prompt": True}).json()
+    wait(client, job["id"], until=("running",))
+    time.sleep(0.3)
+    client.post(f"/api/jobs/{job['id']}/cancel")
+    job = wait(client, job["id"], timeout=2)
+    assert job["status"] == "cancelled" and job["params"]["prompt"] == "x"
+
+
+@pytest.mark.parametrize("label", ["Separate vocals", "Encode audio", "Segment 1/1"])
+def test_cancel_in_any_stage(tmp_path, label):
+    client, store, worker = make(tmp_path, delay=2)  # each stage or step takes 2 s or more
+    worker.backend.loaded = "x"
+    worker.backend.step_delay = 0.3
+    job = post(client, "avatar_single", {"prompt": "x", "stage_1": "at2v", "length_mode": "segments",
+                                         "num_segments": 1}, {"audio": ("a.wav", wav(2), "audio/wav")}).json()
+    end = time.time() + 15
+    while time.time() < end:
+        p = store.get(job["id"]).progress
+        if p.get("stages") and p["stage"] >= 0 and p["stages"][p["stage"]] == label:
+            break
+        time.sleep(0.01)
+    else:
+        raise AssertionError("stage never started")
+    worker.backend.step_delay = 5
+    client.post(f"/api/jobs/{job['id']}/cancel")
+    start = time.time()
+    assert wait(client, job["id"], timeout=3)["status"] == "cancelled"
+    assert time.time() - start < 1.5
+
+
+def test_interrupt_spares_finally_blocks():
+    from webui.progress import Cancelled, interruptible
+
+    state = {"cancel": False, "steps": []}
+
+    def call(name):
+        state["steps"].append(name)
+
+    with pytest.raises(Cancelled):
+        with interruptible(lambda: state["cancel"]):
+            try:
+                state["cancel"] = True
+                call("work")
+            finally:
+                call("cleanup 1")
+                call("cleanup 2")
+    assert state["steps"] == ["cleanup 1", "cleanup 2"]
+
+
+def test_cancel_while_encoding_keeps_the_previous_video(tmp_path):
+    import threading
+
+    import numpy as np
+
+    from webui.media import save_mp4
+    from webui.progress import Cancelled, interruptible
+
+    out = tmp_path / "result.mp4"
+    out.write_bytes(b"earlier")
+    flag = threading.Event()
+    threading.Timer(0.3, flag.set).start()
+    frames = np.random.default_rng(0).integers(0, 255, (120, 480, 832, 3), dtype=np.uint8)
+    with pytest.raises(Cancelled):
+        with interruptible(flag.is_set):
+            save_mp4(frames, out, 25)
+    assert out.read_bytes() == b"earlier" and list(tmp_path.iterdir()) == [out]

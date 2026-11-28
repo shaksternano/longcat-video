@@ -29,8 +29,13 @@ class GpuBackend:
         self.runners[ctx.job.mode](ctx, self.models)
 
     def free_unused(self) -> None:
+        """Drop what an unfinished job left on the GPU: a half-loaded model, or a loaded one's caches."""
         from .models import torch_gc
 
+        pipe = self.models.pipe
+        if pipe is not None:
+            pipe.kv_cache_dict = None
+            pipe.vae.clear_cache()
         torch_gc()
 
     def loaded_id(self) -> str | None:
@@ -68,25 +73,22 @@ class FakeBackend:
         ctx.set_stages(stages)
         frames = []
         for i, s in enumerate(stages):
-            if s["kind"] == "enhance":
+            if s["kind"].startswith("enhance"):
                 continue  # the worker already ran it
             ctx.stage(s["label"])
             if s["kind"].startswith("load:"):
                 want = model_id(ctx.job.mode, ctx.params)
                 if self.loaded != want:
                     self.loaded = None
-                    with ctx.interruptible():
-                        end = time.time() + self.step_delay * 4
-                        while time.time() < end:
-                            _nap()
+                    _wait(self.step_delay * 4)
                     self.loaded = want
                 continue
             if not s["steps"]:
-                time.sleep(self.step_delay)
+                _wait(self.step_delay)
                 continue
             for step in range(s["steps"] + 1):
                 ctx.on_step(step, s["steps"])
-                time.sleep(self.step_delay)
+                _wait(self.step_delay)
             frames.extend(_test_frames(i, 24))
             save_mp4(np.stack(frames), ctx.path("result.mp4"), 24)
             ctx.output("result.mp4", "Result", primary=True, partial=i < len(stages) - 1)
@@ -104,6 +106,12 @@ class FakeBackend:
     def status(self) -> dict:
         return {"loaded_model": self.loaded and self.loaded.split(":")[0].replace("base", "fake-base")
                 .replace("avatar", "fake-avatar"), "gpu": {"name": "fake"}, "fake": True}
+
+
+def _wait(seconds: float) -> None:
+    end = time.time() + seconds
+    while time.time() < end:
+        _nap()
 
 
 def _nap() -> None:

@@ -223,10 +223,17 @@ def create_app(store: JobStore, worker: Worker, modes: list[Mode]) -> FastAPI:
                 shutil.copyfile(reused[name], dest)
             job.inputs[name] = dest.name
         try:
-            if params.get("length_mode") == "audio":
-                durations = {n: audio_duration(inputs_dir / fn) for n, fn in job.inputs.items()
-                             if n.startswith("audio")}
-                resolve_length(mode.id, params, durations)
+            durations = {}
+            for n, fn in job.inputs.items():
+                if n.startswith("audio"):
+                    try:
+                        durations[n] = audio_duration(inputs_dir / fn)
+                    except ValueError:
+                        if params.get("length_mode") == "audio":
+                            raise
+            if durations:
+                params["audio_durations"] = durations  # for the time estimate
+            resolve_length(mode.id, params, durations)
         except (ValueError, KeyError, OSError) as e:
             shutil.rmtree(store.dir(job.id), ignore_errors=True)
             return JSONResponse({"detail": str(e)}, status_code=422)
@@ -264,6 +271,8 @@ def create_app(store: JobStore, worker: Worker, modes: list[Mode]) -> FastAPI:
             extra = {"segments": params["num_segments"], "audio_seconds": params["audio_seconds"]}
         elif mode.id == "long":
             extra = {"segments": params["num_segments"]}
+        shown = {f.name for f in mode.fields if f.type == "file"}
+        params["audio_durations"] = {k: v for k, v in durations.items() if k in shown}
         stages = plan(mode.id, params)
         t = worker.timings
         # The model this job would find loaded: whatever the last queued or running job uses.
@@ -275,10 +284,11 @@ def create_app(store: JobStore, worker: Worker, modes: list[Mode]) -> FastAPI:
         loads = [s for s in stages if s["kind"].startswith("load:")]
         load_seconds = None if skip_load else remaining_for(loads, t)
         unknown = [s["label"] for s in stages if not (s in loads and skip_load)
-                   and t.stage(s["kind"], s["steps"]) is None]
+                   and not s["kind"].startswith("enhance") and t.get(s["kind"]) is None]
+        unknown = list(dict.fromkeys(unknown))
         # How many runs the estimate rests on: the least-timed generation stage.
         runs = min((t.get(s["kind"]) or {}).get("n", 0) for s in stages
-                   if s not in loads and s["kind"] != "enhance")
+                   if s not in loads and not s["kind"].startswith("enhance"))
         est = estimates()
         wait = 0.0
         for j in active:

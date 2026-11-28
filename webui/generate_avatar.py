@@ -14,7 +14,7 @@ import torch
 from .jobs import JobContext
 from .media import save_mp4, to_pil, to_uint8
 from .models import DEVICE, AvatarKey, ModelManager, torch_gc
-from .plans import avatar_key_fields, plan
+from .plans import ENCODE_AUDIO, avatar_key_fields, avatar_seconds, plan, vocal_labels
 from .spec import AVATAR_NEGATIVE_PROMPT
 
 NUM_FRAMES = 93
@@ -40,7 +40,7 @@ class _Settings:
         self.fps, self.audio_stride = (25, 1) if self.model_type == "avatar-v1.5" else (16, 2)
         self.segments = max(1, int(p["num_segments"]))
         self.use_kv_cache = int(p.get("mix_steps", 0)) == 0
-        self.duration = NUM_FRAMES / self.fps + (self.segments - 1) * (NUM_FRAMES - NUM_COND) / self.fps + 1.0
+        self.duration = avatar_seconds(p)
         self.height, self.width = (480, 832) if p["resolution"] == "480p" else (768, 1280)
 
 
@@ -63,7 +63,8 @@ def _embed(pipe, speech: np.ndarray, s: _Settings) -> torch.Tensor:
 def _separate(separator, path, duration: float) -> np.ndarray:
     from longcat_video.audio_process.vocal_separator import separate_vocals
 
-    speech, sr = separate_vocals(separator, str(path), duration=duration)
+    # One chunk at a time: ONNX Runtime on the CPU is about 6x slower per chunk with two in a batch.
+    speech, sr = separate_vocals(separator, str(path), batch_size=1, duration=duration)
     if speech.size == 0:
         raise ValueError(f"No vocals detected in {path.name}")
     return speech
@@ -132,13 +133,12 @@ def run_avatar_single(ctx: JobContext, mm: ModelManager) -> None:
     s = _Settings(p)
     ctx.set_stages(plan(ctx.job.mode, p))
     ctx.stage("Load model")
-    with ctx.interruptible():
-        pipe, separator = mm.avatar(_model_key(p, "single"))
+    pipe, separator = mm.avatar(_model_key(p, "single"))
 
-    ctx.stage("Process audio", detail="Separating vocals")
+    ctx.stage(vocal_labels("avatar_single", p)["audio"])
     audio = ctx.input("audio")
     speech = _pad_to(_separate(separator, audio, s.duration), s.duration)
-    ctx.detail("Encoding audio")
+    ctx.stage(ENCODE_AUDIO)
     full = _embed(pipe, speech, s)
 
     image = None
@@ -209,18 +209,21 @@ def run_avatar_multi(ctx: JobContext, mm: ModelManager) -> None:
     masks, has_others = _masks(image.size, p.get("bbox"))
 
     ctx.stage("Load model")
-    with ctx.interruptible():
-        pipe, separator = mm.avatar(_model_key(p, "multi"))
+    pipe, separator = mm.avatar(_model_key(p, "multi"))
 
-    ctx.stage("Process audio", detail="Separating vocals")
     a1, a2 = ctx.input("audio1"), ctx.input("audio2")
-    left = _separate(separator, a1, s.duration) if a1 else None
-    right = _separate(separator, a2, s.duration) if a2 else None
+    labels = vocal_labels("avatar_multi", p)
+    speech = {}
+    for name, path in (("audio1", a1), ("audio2", a2)):
+        if path:
+            ctx.stage(labels[name])
+            speech[name] = _separate(separator, path, s.duration)
+    ctx.stage(ENCODE_AUDIO)
+    left, right = speech.get("audio1"), speech.get("audio2")
     left, right, mix = _prepare_multi(left, right, a1, a2, s.duration, p["audio_type"])
     mix_path = ctx.tmp_dir() / "mix.wav"
     sf.write(str(mix_path), mix, SAMPLE_RATE)
 
-    ctx.detail("Encoding audio")
     left_emb, right_emb = _embed(pipe, left, s), _embed(pipe, right, s)
     embs = [left_emb, right_emb]
     if has_others:

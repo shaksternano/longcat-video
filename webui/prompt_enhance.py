@@ -232,14 +232,20 @@ def attachments_for(mode: str, params: dict, input_path) -> list[tuple[str, dict
 
 
 def enhance_job(cfg: LLMConfig, mode: str, params: dict, input_path,
-                transport: httpx.BaseTransport | None = None) -> None:
-    """Rewrite the job's prompt(s) in place, keeping the originals. Raises EnhanceError."""
+                transport: httpx.BaseTransport | None = None, on_prompt=None) -> None:
+    """Rewrite the job's prompt(s) in place, keeping the originals. Raises EnhanceError.
+
+    ``on_prompt(done, total)`` is called as each prompt of an interactive job is finished.
+    """
     attachments = attachments_for(mode, params, input_path)
     if mode == "interactive":
         originals = list(params["prompt_list"])
         done: list[str] = []
+        report = on_prompt if on_prompt and len(originals) > 1 else lambda n, total: None
+        report(0, len(originals))
         for p in originals:
             done.append(enhance(cfg, mode, p, attachments, context=done, transport=transport))
+            report(len(done), len(originals))
         params["original_prompt_list"] = originals
         params["prompt_list"] = done
         params["prompts"] = "\n".join(done)

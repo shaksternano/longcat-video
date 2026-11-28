@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import subprocess
+import tempfile
+import time
 from pathlib import Path
 from typing import Sequence
 
@@ -45,17 +47,27 @@ def save_mp4(frames, path: Path, fps: float, audio: Path | None = None, crf: int
             "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
             "-c:v", "libx264", "-crf", str(crf), "-preset", "medium", "-pix_fmt", "yuv420p",
             "-movflags", "+faststart", str(tmp)]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-    try:
-        for start in range(0, n, 16):
-            proc.stdin.write(memoryview(video[start:start + 16]).cast("B"))
-        proc.stdin.close()
-        err = proc.stderr.read().decode(errors="replace")
-        code = proc.wait()
-    except BaseException:
-        proc.kill()
-        proc.wait()
-        raise
+    with tempfile.TemporaryFile() as errors:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=errors)
+        try:
+            for start in range(0, n, 16):
+                try:
+                    proc.stdin.write(memoryview(video[start:start + 16]).cast("B"))
+                except BrokenPipeError:  # ffmpeg gave up; its exit code and message say why
+                    break
+            try:
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
+            while (code := proc.poll()) is None:  # polled rather than waited for, so Cancel can interrupt it
+                time.sleep(0.02)
+        except BaseException:
+            proc.kill()
+            proc.wait()
+            tmp.unlink(missing_ok=True)
+            raise
+        errors.seek(0)
+        err = errors.read().decode(errors="replace")
     if code:
         tmp.unlink(missing_ok=True)
         raise RuntimeError(f"ffmpeg failed ({code}): {err.strip()[-500:]}")

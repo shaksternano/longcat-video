@@ -12,6 +12,7 @@ import math
 
 LOAD = "Load model"
 ENHANCE = "Enhance prompt"
+ENCODE_AUDIO = "Encode audio"
 NUM_FRAMES, COND_FRAMES = 93, 13  # every segment is 93 frames; each continuation reuses 13
 MAX_AUTO_SEGMENTS = 150
 
@@ -49,6 +50,35 @@ def resolve_length(mode: str, p: dict, durations: dict[str, float]) -> None:
                          f"{MAX_AUTO_SEGMENTS}. Trim the audio or set a number of segments.")
     p["num_segments"] = n
     p["audio_seconds"] = round(seconds, 2)
+
+
+def avatar_seconds(p: dict) -> float:
+    """Seconds of audio an avatar job uses: the video's length plus a second of margin."""
+    segments = max(1, int(p.get("num_segments", 1)))
+    return (NUM_FRAMES + (segments - 1) * (NUM_FRAMES - COND_FRAMES)) / avatar_fps(p["model_version"]) + 1.0
+
+
+def vocal_labels(mode: str, p: dict) -> dict[str, str]:
+    """Stage label for separating the vocals of each uploaded audio file."""
+    if mode == "avatar_single":
+        return {"audio": "Separate vocals"}
+    known = p.get("audio_durations") or {}
+    names = [n for n in ("audio1", "audio2") if n in known] or ["audio1", "audio2"]
+    return {n: f"Separate vocals (person {n[-1]})" for n in names}
+
+
+# Kim_Vocal_2, the vocal separation model: samples per chunk, chunk stride and edge trim at 44.1 kHz.
+_VOCAL_RATE, _VOCAL_CHUNK, _VOCAL_STRIDE, _VOCAL_TRIM = 44100, 261120, 195840, 3840
+
+
+def vocal_chunks(seconds: float, wanted: float) -> int:
+    """Chunks run for ``seconds`` of audio of which ``wanted`` are used (see vocal_separator.py)."""
+    n = min(seconds * _VOCAL_RATE, math.ceil(wanted * _VOCAL_RATE) + _VOCAL_CHUNK)
+    gen = _VOCAL_CHUNK - 2 * _VOCAL_TRIM
+    padded = n + gen + 2 * _VOCAL_TRIM - n % gen
+    return math.ceil(padded / _VOCAL_STRIDE)
+
+
 REFINE_720 = "Refine to 720p"
 
 
@@ -116,7 +146,8 @@ def plan(mode: str, p: dict) -> list[dict]:
     stages = _plan(mode, p)
     if p.get("enhance_prompt"):
         n = len(p.get("prompt_list") or [1]) if mode == "interactive" else 1
-        stages.insert(0, _stage(ENHANCE, "enhance", n))  # one LLM call per prompt, counted as steps
+        # One LLM call per prompt, counted as steps.
+        stages.insert(0, _stage(ENHANCE, "enhance" if n == 1 else "enhance:multi", n))
     return stages
 
 
@@ -125,7 +156,12 @@ def _plan(mode: str, p: dict) -> list[dict]:
         s = avatar_settings(p)
         cfg = "distill" if s["distill"] else "cfg"
         res = p.get("resolution", "480p")
-        stages = [_stage(LOAD, load_kind(mode, p)), _stage("Process audio", f"audio:{s['version']}")]
+        stages = [_stage(LOAD, load_kind(mode, p))]
+        wanted = avatar_seconds(p)
+        known = p.get("audio_durations") or {}
+        for name, label in vocal_labels(mode, p).items():
+            stages.append(_stage(label, "vocals", vocal_chunks(known.get(name, wanted), wanted)))
+        stages.append(_stage(ENCODE_AUDIO, f"encode_audio:{s['version']}"))
         for i in range(s["segments"]):
             part = "first" if i == 0 else "cont"
             stages.append(_stage(f"Segment {i + 1}/{s['segments']}",

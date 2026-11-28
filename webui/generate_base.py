@@ -36,9 +36,9 @@ def _sampling(p: dict) -> dict:
 
 @contextmanager
 def _stage1_loras(pipe, use_distill: bool):
-    if use_distill:
-        pipe.dit.enable_loras(["cfg_step_lora"])
     try:
+        if use_distill:
+            pipe.dit.enable_loras(["cfg_step_lora"])
         yield
     finally:
         pipe.dit.disable_all_loras()
@@ -46,9 +46,9 @@ def _stage1_loras(pipe, use_distill: bool):
 
 @contextmanager
 def _refine_loras(pipe):
-    pipe.dit.enable_loras(["refinement_lora"])
-    pipe.dit.enable_bsa()
     try:
+        pipe.dit.enable_loras(["refinement_lora"])
+        pipe.dit.enable_bsa()
         yield
     finally:
         pipe.dit.disable_all_loras()
@@ -58,8 +58,7 @@ def _refine_loras(pipe):
 
 def _load(ctx: JobContext, mm: ModelManager):
     ctx.stage("Load model")
-    with ctx.interruptible():
-        pipe = mm.base()
+    pipe = mm.base()
     pipe._clear_cache()
     return pipe
 

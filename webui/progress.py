@@ -8,6 +8,7 @@ raises ``Cancelled`` when the user has cancelled it.
 
 from __future__ import annotations
 
+import logging
 import sys
 import threading
 from contextlib import contextmanager
@@ -20,11 +21,20 @@ class Cancelled(BaseException):
     """Derives from BaseException so library code with ``except Exception`` doesn't swallow it."""
 
 
+# Functions that leave state behind if cut short: context managers and finalizers, and the avatar
+# model's LoRA switch, which changes several weights before recording which ones are active.
+_UNSAFE_NAMES = {"__enter__", "__exit__", "__del__", "set_lora_mix_step"}
+_LOGGING = logging.__file__  # its handlers release their locks in a ``finally``
+
+
 def _unsafe_to_interrupt(frame) -> bool:
-    """True inside an import or cleanup code, which must not be cut short."""
+    """True inside code that must not be cut short, or while a cancel is already unwinding."""
+    if isinstance(sys.exc_info()[1], Cancelled):
+        return True  # a ``finally`` block is cleaning up
     while frame is not None:
         code = frame.f_code
-        if code.co_filename.startswith("<frozen importlib") or code.co_name in ("__exit__", "__del__"):
+        if (code.co_name in _UNSAFE_NAMES or code.co_filename == _LOGGING
+                or code.co_filename.startswith("<frozen importlib")):
             return True
         frame = frame.f_back
     return False
@@ -32,7 +42,7 @@ def _unsafe_to_interrupt(frame) -> bool:
 
 @contextmanager
 def interruptible(cancelled: Callable[[], bool]):
-    """Let a long call with no cancel checks of its own, such as loading weights, be cancelled.
+    """Let code with no cancel checks of its own, such as loading weights or decoding video, be cancelled.
 
     A profile hook on this thread raises Cancelled at the next Python function call.
     """
@@ -82,6 +92,8 @@ def install() -> None:
     base_mod.tqdm = ReportingTqdm
     try:
         import longcat_video.pipeline_longcat_video_avatar as avatar_mod
+        import longcat_video.audio_process.vocal_separator as vocals_mod
     except ImportError:  # avatar extras (audio_separator, librosa) not installed
         return
     avatar_mod.tqdm = ReportingTqdm
+    vocals_mod.tqdm = ReportingTqdm

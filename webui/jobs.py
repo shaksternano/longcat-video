@@ -13,7 +13,7 @@ import time
 import traceback
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Callable, Protocol
 
 from . import progress
 from .estimate import Timings
@@ -209,7 +209,7 @@ class JobContext:
             ts = self._step_times[-10:]
             if len(ts) >= 2:
                 p["sec_per_step"] = (ts[-1] - ts[0]) / (len(ts) - 1)
-        p["step"], p["steps"] = done, total
+        p["step"], p["steps"], p["step_at"] = done, total, now
         self.check_cancel()
 
     def check_cancel(self) -> None:
@@ -217,8 +217,34 @@ class JobContext:
             raise progress.Cancelled()
 
     def interruptible(self):
-        """Wrap a long call that never reaches check_cancel(), so Cancel still works during it."""
+        """Make Cancel work inside calls that never reach check_cancel()."""
         return progress.interruptible(lambda: self.job.cancel_requested)
+
+    def run_abandonable(self, fn: Callable[[Callable[[int, int], None]], None]) -> None:
+        """Run ``fn`` on its own thread and return when it's done, or raise Cancelled and leave it behind.
+
+        For waits that can't be interrupted, such as an LLM reply. ``fn`` gets a progress callback,
+        which also stops it at its next step after a cancel.
+        """
+        error: list[BaseException] = []
+
+        def on_step(done: int, total: int) -> None:
+            self.check_cancel()  # before touching the progress of a job that may be over
+            self.on_step(done, total)
+
+        def target():
+            try:
+                fn(on_step)
+            except BaseException as e:
+                error.append(e)
+
+        thread = threading.Thread(target=target, daemon=True, name="abandonable")
+        thread.start()
+        while thread.is_alive():
+            self.check_cancel()
+            thread.join(0.05)
+        if error:
+            raise error[0]
 
     # -- outputs ------------------------------------------------------------
     def output(self, file: str, label: str, primary: bool = False, partial: bool = False) -> None:
@@ -313,7 +339,10 @@ class Worker(threading.Thread):
         else:
             ctx.detail(cfg.model)
             try:
-                pe.enhance_job(cfg, job.mode, job.params, ctx.input, transport=self.llm_transport)
+                params = dict(job.params)
+                ctx.run_abandonable(lambda on_prompt: pe.enhance_job(
+                    cfg, job.mode, params, ctx.input, transport=self.llm_transport, on_prompt=on_prompt))
+                job.params.update(params)
                 job.params["enhance_status"] = (f"written by {cfg.model}" if empty else f"enhanced by {cfg.model}")
             except pe.EnhanceError as e:
                 if empty:
@@ -333,7 +362,8 @@ class Worker(threading.Thread):
         try:
             if job.params.get("enhance_prompt"):
                 self._enhance(ctx)
-            self.backend.run(ctx)
+            with ctx.interruptible():
+                self.backend.run(ctx)
             ctx.finish_stage()
             job.status = "done"
         except progress.Cancelled:

@@ -2,6 +2,7 @@ import math
 import librosa
 import numpy as np
 import torch
+from tqdm import tqdm
 
 from audio_separator.separator.uvr_lib_v5 import spec_utils
 
@@ -25,7 +26,7 @@ def _demix_batched(model, mix, batch_size):
     result = np.zeros((1, 2, mixture.shape[-1]), dtype=np.float32)
     divider = np.zeros_like(result)
 
-    for group_start in range(0, len(starts), batch_size):
+    for group_start in tqdm(range(0, len(starts), batch_size)):
         batch_parts = []
         batch_meta = []
         for start in starts[group_start : group_start + batch_size]:

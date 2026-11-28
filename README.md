@@ -280,6 +280,8 @@ Options:
 - `--unload-after MINUTES` frees GPU memory once the queue has been empty that long. The default is 10 minutes; `0` keeps the model loaded. You can also change it from the "Auto-unload" menu in the top bar, and the server remembers the last value. The "Unload model" button frees the memory right away.
 - `--fake` simulates generation without a GPU, for working on the UI.
 
+**Prompt enhancement:** with "Enhance prompt with an LLM" on (the default), an LLM rewrites your prompt into a more detailed one before generating. Set the LLM up under Settings: the base URL of any OpenAI-compatible API (Ollama, llama.cpp, vLLM, LM Studio, OpenRouter and others), an optional API key, and a model from the list the API reports. Per job you can also send the reference image (on by default; for video continuation, the last frame) and the audio (off by default; needs a model with audio input, such as Gemma 4). Your original prompt is kept with the job. If the LLM can't be reached, the job continues with your prompt as written. The API key is stored in `settings.json` in the output folder; `LONGCAT_LLM_API_KEY` works too.
+
 Only one model family stays loaded at a time, so switching between base and avatar modes, or changing an avatar's distillation settings, reloads the weights. Tests: `python -m pytest webui/tests`.
 
 ### Run Streamlit

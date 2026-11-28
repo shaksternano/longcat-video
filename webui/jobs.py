@@ -151,11 +151,18 @@ class JobContext:
 
     # -- progress -----------------------------------------------------------
     def set_stages(self, plan: list[dict]) -> list[str]:
-        """Start progress tracking from a plan (see plans.py). Returns the stage labels."""
+        """Start progress tracking from a plan (see plans.py).
+
+        Returns the labels of the generator's own stages, without the prompt-enhance stage the
+        worker runs first. Calling it again with the same plan keeps the progress so far.
+        """
+        from .plans import ENHANCE
+
         labels = [s["label"] for s in plan]
-        self.job.progress = {"stages": labels, "plan": plan, "stage": -1, "step": 0, "steps": 0,
-                             "stage_started": time.time(), "sec_per_step": None, "detail": ""}
-        return labels
+        if self.job.progress.get("stages") != labels:
+            self.job.progress = {"stages": labels, "plan": plan, "stage": -1, "step": 0, "steps": 0,
+                                 "stage_started": time.time(), "sec_per_step": None, "detail": ""}
+        return [label for label in labels if label != ENHANCE]
 
     def stage(self, label: str, detail: str = "") -> None:
         self.check_cancel()
@@ -248,6 +255,7 @@ class Worker(threading.Thread):
         self.queue: "queue.Queue[str]" = queue.Queue()
         self.current: str | None = None
         self.idle_since = time.time()
+        self.llm_transport = None  # tests swap in a fake LLM
 
     def busy(self) -> bool:
         return self.current is not None or any(j.status == "queued" for j in self.store.jobs.values())
@@ -283,6 +291,28 @@ class Worker(threading.Thread):
             self._run_job(job)
             self.idle_since = time.time()
 
+    def _enhance(self, ctx: JobContext) -> None:
+        """Rewrite the prompt with the configured LLM. On failure, carry on with the original."""
+        from . import prompt_enhance as pe
+        from .plans import ENHANCE, plan
+
+        job = ctx.job
+        ctx.set_stages(plan(job.mode, job.params))
+        ctx.stage(ENHANCE)
+        cfg = pe.config_from_settings(self.store.settings())
+        if not cfg.configured:
+            job.params["enhance_status"] = "skipped: no LLM is set up in Settings"
+        else:
+            ctx.detail(cfg.model)
+            try:
+                pe.enhance_job(cfg, job.mode, job.params, ctx.input, transport=self.llm_transport)
+                job.params["enhance_status"] = f"enhanced by {cfg.model}"
+            except pe.EnhanceError as e:
+                job.params["enhance_status"] = f"failed, used your prompt: {e}"
+                log.warning("[%s] prompt enhancement failed: %s", job.id, e)
+        self.store.save(job)
+        ctx.check_cancel()
+
     def _run_job(self, job: Job) -> None:
         ctx = JobContext(job, self.store, self.timings)
         self.current = job.id
@@ -291,6 +321,8 @@ class Worker(threading.Thread):
         self.store.save(job)
         progress.set_listener(ctx.on_step)
         try:
+            if job.params.get("enhance_prompt"):
+                self._enhance(ctx)
             self.backend.run(ctx)
             ctx.finish_stage()
             job.status = "done"

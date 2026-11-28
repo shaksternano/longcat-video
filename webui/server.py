@@ -11,6 +11,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 
 from .estimate import remaining_for, running_estimate
@@ -86,18 +87,69 @@ def create_app(store: JobStore, worker: Worker, modes: list[Mode]) -> FastAPI:
                 "queued": sum(1 for j in jobs if j.status == "queued"),
                 "unload_after_min": worker.unload_after / 60 or None}
 
+    def public_settings() -> dict:
+        saved = store.settings()
+        return {
+            "unload_after_min": (worker.unload_after / 60) or None,
+            "llm_url": saved.get("llm_url", ""),
+            "llm_model": saved.get("llm_model", ""),
+            "llm_has_key": bool(saved.get("llm_api_key")),  # the key itself is never sent back
+            "llm_key_from_env": bool(os.environ.get("LONGCAT_LLM_API_KEY")) and not saved.get("llm_api_key"),
+        }
+
+    @app.get("/api/settings")
+    def get_settings():
+        return public_settings()
+
     @app.post("/api/settings")
     async def update_settings(request: Request):
+        """Update any of: unload_after_min, llm_url, llm_model, llm_api_key ("" clears the key)."""
         try:
             body = await request.json()
-            minutes = float(body["unload_after_min"])
-        except (ValueError, KeyError, TypeError):
-            raise HTTPException(400, "Expected {\"unload_after_min\": number}")
-        if not 0 <= minutes <= 24 * 60:
-            raise HTTPException(422, "unload_after_min must be between 0 and 1440")
-        worker.unload_after = minutes * 60
-        store.save_settings(unload_after_min=minutes)
-        return {"unload_after_min": minutes or None}
+        except ValueError:
+            raise HTTPException(400, "Expected a JSON object")
+        if not isinstance(body, dict):
+            raise HTTPException(400, "Expected a JSON object")
+        known = {"unload_after_min", "llm_url", "llm_model", "llm_api_key"}
+        if not known & body.keys():
+            raise HTTPException(400, f"Expected one of: {', '.join(sorted(known))}")
+        changes: dict = {}
+        if "unload_after_min" in body:
+            try:
+                minutes = float(body["unload_after_min"])
+            except (TypeError, ValueError):
+                raise HTTPException(400, "unload_after_min must be a number")
+            if not 0 <= minutes <= 24 * 60:
+                raise HTTPException(422, "unload_after_min must be between 0 and 1440")
+            changes["unload_after_min"] = minutes
+        for key in ("llm_url", "llm_model", "llm_api_key"):
+            if key in body:
+                if not isinstance(body[key], str):
+                    raise HTTPException(400, f"{key} must be a string")
+                changes[key] = body[key].strip()
+        url = changes.get("llm_url")
+        if url and not re.match(r"^https?://", url):
+            raise HTTPException(422, "The API URL must start with http:// or https://")
+        if "unload_after_min" in changes:
+            worker.unload_after = changes["unload_after_min"] * 60
+        store.save_settings(**changes)
+        return public_settings()
+
+    @app.post("/api/llm/models")
+    async def llm_models(request: Request):
+        """List the models at a URL (the one typed in Settings, before it's saved). Uses the saved key
+        unless a new one is given."""
+        from .prompt_enhance import EnhanceError, LLMConfig, config_from_settings, list_models
+
+        body = await request.json()
+        saved = config_from_settings(store.settings())
+        key = body.get("api_key")
+        cfg = LLMConfig(url=str(body.get("url") or saved.url).strip().rstrip("/"), model="",
+                        api_key=key if isinstance(key, str) and key else saved.api_key)
+        try:
+            return {"models": await run_in_threadpool(list_models, cfg, worker.llm_transport)}
+        except EnhanceError as e:
+            raise HTTPException(502, str(e))
 
     @app.post("/api/unload")
     def unload():

@@ -13,8 +13,43 @@
       <span class="logo" aria-hidden="true"><svg viewBox="0 0 32 32"><rect width="32" height="32" rx="7"/><path d="M12 9.5v13l11-6.5z"/></svg></span>
       <h1>LongCat-Video Studio</h1>
     </div>
-    <div class="status" id="status" aria-live="polite"></div>
+    <div class="top-right">
+      <div class="status" id="status" aria-live="polite"></div>
+      <button type="button" class="btn small" id="open-settings">Settings</button>
+    </div>
   </header>
+
+  <dialog id="settings" aria-labelledby="settings-title">
+    <form id="settings-form" method="dialog" novalidate>
+      <h2 id="settings-title">Settings</h2>
+      <h3>Prompt enhancement LLM</h3>
+      <p class="help">Any OpenAI-compatible API: Ollama, llama.cpp, vLLM, LM Studio, OpenRouter, OpenAI and others.
+        Jobs with "Enhance prompt" on send the prompt (and, if allowed, the image or audio) to this model.</p>
+      <div class="field">
+        <label for="llm-url">API base URL</label>
+        <input type="text" id="llm-url" placeholder="http://localhost:11434/v1" autocomplete="off" spellcheck="false">
+        <div class="help">Usually ends in /v1.</div>
+      </div>
+      <div class="field">
+        <label for="llm-key">API key (optional)</label>
+        <input type="password" id="llm-key" autocomplete="off">
+        <div class="help" id="llm-key-help"></div>
+      </div>
+      <div class="field">
+        <label for="llm-model">Model</label>
+        <div class="bbox-row">
+          <select id="llm-model"></select>
+          <button type="button" class="btn small" id="llm-load">Load models</button>
+        </div>
+        <div class="help" id="llm-models-status" aria-live="polite"></div>
+      </div>
+      <div class="form-error" id="settings-error" role="alert" hidden></div>
+      <div class="form-actions">
+        <button type="submit" class="btn primary" id="settings-save" value="save">Save</button>
+        <button type="button" class="btn ghost" id="settings-cancel">Cancel</button>
+      </div>
+    </form>
+  </dialog>
 
   <main class="layout">
     <section class="panel form-panel" aria-label="New generation">

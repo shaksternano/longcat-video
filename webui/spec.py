@@ -88,6 +88,21 @@ def _prompt(default: str = "") -> Field:
                  help="Longer, more descriptive prompts give better results.")
 
 
+def _enhance(image: str = "", audio: bool = False) -> list[Field]:
+    """Prompt-upscaler toggles. ``image`` is the label for sending the picture, if the mode has one."""
+    fields = [Field("enhance_prompt", "Enhance prompt with an LLM", "checkbox", default=True,
+                    help="An LLM rewrites the prompt into a more detailed one before generating. "
+                         "Your original is kept. Set the LLM up in Settings.")]
+    if image:
+        fields.append(Field("enhance_send_image", image, "checkbox", default=True,
+                            show_if={"enhance_prompt": True}, help="Needs a model that accepts images."))
+    if audio:
+        fields.append(Field("enhance_send_audio", "Send the audio to the LLM", "checkbox", default=False,
+                            show_if={"enhance_prompt": True},
+                            help="Needs a model that accepts audio input, such as Gemma 4."))
+    return fields
+
+
 def _seed() -> Field:
     return Field("seed", "Seed", "number", default=42, integer=True, min=0, max=2**31 - 1, advanced=True)
 
@@ -155,6 +170,7 @@ def _avatar_fields(single: bool) -> list[Field]:
         ]
     fields += [
         _prompt(),
+        *_enhance(image="Send the reference image to the LLM", audio=True),
         Field("negative_prompt", "Negative prompt", "textarea", default=AVATAR_NEGATIVE_PROMPT, advanced=True,
               show_if={"use_distill": False}),
         _resolution(),
@@ -271,6 +287,7 @@ def build_modes() -> list[Mode]:
     return [
         Mode("t2v", "Text to video", "base", "Generate a 93-frame clip from a text prompt.", [
             _prompt(),
+            *_enhance(),
             Field("height", "Height", "number", default=480, integer=True, min=256, max=1280, step=16),
             Field("width", "Width", "number", default=832, integer=True, min=256, max=1280, step=16),
             *_base_sampling(),
@@ -278,12 +295,14 @@ def build_modes() -> list[Mode]:
         Mode("i2v", "Image to video", "base", "Animate a still image, guided by a prompt.", [
             Field("image", "Image", "file", required=True, accept=IMAGE_EXT, kind="image"),
             _prompt(),
+            *_enhance(image="Send the image to the LLM"),
             _resolution(),
             *_base_sampling(),
         ]),
         Mode("vc", "Video continuation", "base", "Continue an existing video for another 80 frames.", [
             Field("video", "Video to continue", "file", required=True, accept=VIDEO_EXT, kind="video"),
             _prompt(),
+            *_enhance(image="Send the video's last frame to the LLM"),
             _resolution(),
             Field("prepend_input", "Include the input video in the result", "checkbox", default=True),
             Field("num_cond_frames", "Conditioning frames", "number", default=13, integer=True, min=1, max=40,
@@ -293,6 +312,7 @@ def build_modes() -> list[Mode]:
         Mode("long", "Long video", "base",
              "Text to video, then repeated continuation with the same prompt (about 5.3 s per extra segment).", [
                  _prompt(),
+                 *_enhance(),
                  Field("length_mode", "Length", "select", default="seconds", options=[
                      {"value": "seconds", "label": "Target duration"},
                      {"value": "clips", "label": "Number of clips"},
@@ -307,6 +327,7 @@ def build_modes() -> list[Mode]:
              "A long video where each clip follows its own prompt, continuing from the previous clip.", [
                  Field("prompts", "Prompts, one per clip", "textarea", required=True, rows=8,
                        help="One prompt per line. Line 1 starts the video; each later line continues it."),
+                 *_enhance(),
                  *_base_sampling(),
              ], check=_check_interactive),
         Mode("avatar_single", "Avatar: one person", "avatar",

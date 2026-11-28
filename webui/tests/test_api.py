@@ -162,7 +162,7 @@ def test_progress_is_reported(tmp_path):
         job = client.get(f"/api/jobs/{job_id}").json()
         if job["status"] == "running" and job["progress"].get("steps"):
             seen.add(job["progress"]["stage"])
-            assert job["progress"]["stages"] == ["Load model", "Clip 1/3", "Clip 2/3", "Clip 3/3"]
+            assert job["progress"]["stages"] == ["Enhance prompt", "Load model", "Clip 1/3", "Clip 2/3", "Clip 3/3"]
         if job["status"] == "done":
             break
         time.sleep(0.02)
@@ -235,13 +235,13 @@ def test_unload_after_idle(tmp_path, monkeypatch):
 
 def test_unload_setting_from_ui_is_saved(tmp_path):
     client, store, worker = make(tmp_path)
-    assert client.post("/api/settings", json={"unload_after_min": 30}).json() == {"unload_after_min": 30}
+    assert client.post("/api/settings", json={"unload_after_min": 30}).json()["unload_after_min"] == 30
     assert worker.unload_after == 1800
     assert client.get("/api/status").json()["unload_after_min"] == 30
     assert store.settings() == {"unload_after_min": 30}
     assert client.post("/api/settings", json={"unload_after_min": -1}).status_code == 422
     assert client.post("/api/settings", json={"nope": 1}).status_code == 400
-    assert client.post("/api/settings", json={"unload_after_min": 0}).json() == {"unload_after_min": None}
+    assert client.post("/api/settings", json={"unload_after_min": 0}).json()["unload_after_min"] is None
     assert JobStore(tmp_path).settings() == {"unload_after_min": 0}  # survives a restart
 
 
@@ -365,3 +365,142 @@ def test_estimate_uses_audio_length_from_the_browser(app):
     assert no_audio["seconds"] is None and "audio" in no_audio["note"]
     e = estimate(client, "avatar_single", {"stage_1": "at2v", "_audio_durations": {"audio": 10.0}})
     assert e["segments"] == 3 and e["audio_seconds"] == 10.0
+
+
+# ---------------------------------------------------------------------------
+# Prompt upscaler, against a fake OpenAI-compatible server
+# ---------------------------------------------------------------------------
+
+class FakeLLM:
+    def __init__(self, reply="<think>hmm</think>Prompt: \"A detailed scene.\"", status=200):
+        self.requests = []
+        self.reply, self.status = reply, status
+
+    def __call__(self, request):
+        import httpx
+
+        self.requests.append(request)
+        if request.headers.get("authorization") not in (None, "Bearer sk-test"):
+            return httpx.Response(401, json={"error": {"message": "bad key"}})
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "qwen"}, {"id": "gemma-4"}]})
+        if self.status != 200:
+            return httpx.Response(self.status, json={"error": {"message": "model exploded"}})
+        body = json.loads(request.content)
+        user = body["messages"][1]["content"]
+        text = user if isinstance(user, str) else user[0]["text"]
+        reply = self.reply if "{" not in self.reply else self.reply.format(prompt=text.split("\n")[-1])
+        return httpx.Response(200, json={"choices": [{"message": {"content": reply}}]})
+
+
+def llm_app(tmp_path, fake=None, **kw):
+    import httpx
+
+    client, store, worker = make(tmp_path, **kw)
+    fake = fake or FakeLLM()
+    worker.llm_transport = httpx.MockTransport(fake)
+    client.post("/api/settings", json={"llm_url": "http://llm.local/v1", "llm_model": "gemma-4",
+                                       "llm_api_key": "sk-test"})
+    return client, store, fake
+
+
+def test_llm_settings_never_return_the_key(tmp_path):
+    client, store, _ = llm_app(tmp_path)
+    s = client.get("/api/settings").json()
+    assert s["llm_url"] == "http://llm.local/v1" and s["llm_model"] == "gemma-4" and s["llm_has_key"] is True
+    assert "sk-test" not in json.dumps(s)
+    assert store.settings()["llm_api_key"] == "sk-test"
+    assert client.post("/api/settings", json={"llm_url": "ftp://x"}).status_code == 422
+    assert client.post("/api/settings", json={"llm_api_key": ""}).json()["llm_has_key"] is False
+
+
+def test_llm_model_list(tmp_path):
+    client, _, fake = llm_app(tmp_path)
+    assert client.post("/api/llm/models", json={}).json() == {"models": ["gemma-4", "qwen"]}
+    assert fake.requests[-1].url == "http://llm.local/v1/models"
+    bad = client.post("/api/llm/models", json={"api_key": "wrong"})
+    assert bad.status_code == 502 and "bad key" in bad.json()["detail"]
+
+
+def test_prompt_is_enhanced_before_generating(tmp_path):
+    client, _, fake = llm_app(tmp_path)
+    job = wait(client, post(client, "t2v", {"prompt": "a cat"}).json()["id"])
+    p = job["params"]
+    assert job["status"] == "done"
+    assert p["original_prompt"] == "a cat"
+    assert p["prompt"] == "A detailed scene."  # <think>, "Prompt:" and quotes stripped
+    assert p["enhance_status"] == "enhanced by gemma-4"
+    body = json.loads(fake.requests[-1].content)
+    assert body["model"] == "gemma-4" and "a cat" in body["messages"][1]["content"]
+
+
+def test_enhance_toggle_off(tmp_path):
+    client, _, fake = llm_app(tmp_path)
+    job = wait(client, post(client, "t2v", {"prompt": "a cat", "enhance_prompt": False}).json()["id"])
+    assert job["params"]["prompt"] == "a cat" and "original_prompt" not in job["params"]
+    assert not [r for r in fake.requests if r.url.path.endswith("/chat/completions")]
+
+
+def test_enhance_failure_falls_back_to_original(tmp_path):
+    client, _, _ = llm_app(tmp_path, fake=FakeLLM(status=500))
+    job = wait(client, post(client, "t2v", {"prompt": "a cat"}).json()["id"])
+    assert job["status"] == "done" and job["params"]["prompt"] == "a cat"
+    assert "model exploded" in job["params"]["enhance_status"]
+
+
+def test_enhance_skipped_without_llm(app):
+    client, _, _ = app
+    job = wait(client, post(client, "t2v", {"prompt": "a cat"}).json()["id"])
+    assert job["params"]["prompt"] == "a cat"
+    assert job["params"]["enhance_status"].startswith("skipped")
+
+
+def _real_png():
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 48), (200, 30, 30)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_image_and_audio_are_sent_when_allowed(tmp_path):
+    client, _, fake = llm_app(tmp_path)
+    files = {"image": ("p.png", _real_png(), "image/png"), "audio": ("s.wav", wav(2), "audio/wav")}
+    wait(client, post(client, "avatar_single", {"prompt": "a singer", "enhance_send_audio": True}, files).json()["id"])
+    parts = json.loads(fake.requests[-1].content)["messages"][1]["content"]
+    kinds = [p["type"] for p in parts]
+    assert "image_url" in kinds and "input_audio" in kinds
+    assert next(p for p in parts if p["type"] == "image_url")["image_url"]["url"].startswith("data:image/jpeg;base64,")
+
+    # Defaults: the image goes, the audio doesn't.
+    wait(client, post(client, "avatar_single", {"prompt": "a singer"}, files).json()["id"])
+    kinds = [p["type"] for p in json.loads(fake.requests[-1].content)["messages"][1]["content"]]
+    assert "image_url" in kinds and "input_audio" not in kinds
+
+    wait(client, post(client, "avatar_single", {"prompt": "a singer", "enhance_send_image": False}, files).json()["id"])
+    assert isinstance(json.loads(fake.requests[-1].content)["messages"][1]["content"], str)  # text only
+
+
+def test_interactive_enhances_each_line_with_context(tmp_path):
+    client, _, fake = llm_app(tmp_path, fake=FakeLLM(reply="Detailed: {prompt}"))
+    job = wait(client, post(client, "interactive", {"prompts": "first\nsecond"}).json()["id"])
+    p = job["params"]
+    assert p["original_prompt_list"] == ["first", "second"]
+    assert p["prompt_list"] == ["Detailed: first", "Detailed: second"]
+    second_call = json.loads(fake.requests[-1].content)["messages"][1]["content"]
+    assert "Earlier steps" in second_call and "Detailed: first" in second_call
+
+
+def test_enhance_is_a_progress_stage(tmp_path):
+    client, _, _ = llm_app(tmp_path)
+    job = post(client, "t2v", {"prompt": "a cat"}).json()
+    seen = set()
+    end = time.time() + 10
+    while time.time() < end:
+        j = client.get(f"/api/jobs/{job['id']}").json()
+        if j["status"] == "running":
+            seen.update(j["progress"]["stages"])
+        if j["status"] == "done":
+            break
+        time.sleep(0.01)
+    assert {"Enhance prompt", "Load model"} <= seen

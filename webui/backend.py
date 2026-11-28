@@ -63,6 +63,8 @@ class FakeBackend:
         ctx.set_stages(stages)
         frames = []
         for i, s in enumerate(stages):
+            if s["kind"] == "enhance":
+                continue  # the worker already ran it
             ctx.stage(s["label"])
             if s["kind"].startswith("load:"):
                 want = model_id(ctx.job.mode, ctx.params)

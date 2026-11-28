@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 
 LOAD = "Load model"
+ENHANCE = "Enhance prompt"
 NUM_FRAMES, COND_FRAMES = 93, 13  # every segment is 93 frames; each continuation reuses 13
 MAX_AUTO_SEGMENTS = 150
 
@@ -104,6 +105,14 @@ def model_id(mode: str, p: dict) -> str:
 
 
 def plan(mode: str, p: dict) -> list[dict]:
+    stages = _plan(mode, p)
+    if p.get("enhance_prompt"):
+        n = len(p.get("prompt_list") or [1]) if mode == "interactive" else 1
+        stages.insert(0, _stage(ENHANCE, "enhance", n))  # one LLM call per prompt, counted as steps
+    return stages
+
+
+def _plan(mode: str, p: dict) -> list[dict]:
     if mode.startswith("avatar"):
         s = avatar_settings(p)
         cfg = "distill" if s["distill"] else "cfg"

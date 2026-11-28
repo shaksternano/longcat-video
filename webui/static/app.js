@@ -33,6 +33,7 @@ const state = {
   values: store.get("lcv.values", {}),   // {modeId: {field: value}}
   files: {},                             // {modeId: {field: File}}
   audioDur: {},                          // {modeId: {field: seconds}}, read by the browser
+  settings: {},                          // server settings (never includes the API key)
   reuse: null,                           // {mode, jobId, inputs: {field: filename}}
   drawTarget: null,                      // bbox field being drawn
   fieldEls: {},
@@ -190,6 +191,11 @@ function renderField(f) {
     const input = el("input", { type: "checkbox", id, onchange: (e) => onValue(f.name, e.target.checked) });
     input.checked = !!value;
     put(wrap, el("label", { class: "toggle", for: id }, input, el("span", { text: f.label })), help);
+    if (f.name === "enhance_prompt") {
+      put(wrap, el("div", { class: "llm-warning", id: "llm-warning", hidden: llmConfigured() },
+        "No LLM is set up, so the prompt will be used as written. ",
+        el("button", { type: "button", onclick: openSettings }, "Open Settings")));
+    }
   } else if (f.type === "select") {
     const select = el("select", { id, onchange: (e) => onValue(f.name, e.target.value) },
       f.options.map((o) => el("option", { value: o.value, disabled: !!o.disabled, text: o.label + (o.disabled ? " (unavailable)" : "") })));
@@ -447,6 +453,9 @@ function reuseJob(job) {
   if (!mode) return;
   const vals = {};
   for (const f of mode.fields) if (f.type !== "file" && f.name in job.params) vals[f.name] = job.params[f.name];
+  // Start again from what the user typed, not the LLM's rewrite, so it isn't enhanced twice.
+  if (job.params.original_prompt) vals.prompt = job.params.original_prompt;
+  if (job.params.original_prompt_list) vals.prompts = job.params.original_prompt_list.join("\n");
   state.values[job.mode] = { ...modeValues(job.mode), ...vals };
   saveValues();
   state.files[job.mode] = {};
@@ -459,11 +468,15 @@ function reuseJob(job) {
 // ---------------------------------------------------------------------------
 // Jobs: in-progress cards and gallery
 // ---------------------------------------------------------------------------
-function promptText(job) {
+function promptText(job, original = false) {
   const p = job.params || {};
-  if (p.prompt_list) return p.prompt_list.map((x, i) => `${i + 1}. ${x}`).join("\n");
+  const list = original ? p.original_prompt_list : p.prompt_list;
+  if (list) return list.map((x, i) => `${i + 1}. ${x}`).join("\n");
+  if (original) return p.original_prompt || "";
   return p.prompt || p.prompts || "";
 }
+
+const wasEnhanced = (job) => !!(job.params && (job.params.original_prompt || job.params.original_prompt_list));
 
 function paramSummary(job) {
   const p = job.params || {};
@@ -593,7 +606,22 @@ function updateCard(card, job, force = false) {
   const took = job.finished_at && job.started_at ? ` · took ${fmtDuration(job.finished_at - job.started_at)}` : "";
   $(".when", card).textContent = fmtWhen(job.created_at) + took;
   $(".prompt", card).textContent = promptText(job);
+  const promptEl = $(".prompt", card);
+  let toggle = $(".prompt-toggle", card);
+  if (wasEnhanced(job)) {
+    if (!toggle) {
+      toggle = el("button", { type: "button", class: "chip prompt-toggle", onclick: () => {
+        card._showOriginal = !card._showOriginal;
+        updateCard(card, card._job, true);
+      } });
+      promptEl.after(toggle);
+    }
+    toggle.textContent = card._showOriginal ? "Show enhanced prompt" : "Show your original prompt";
+    promptEl.textContent = (card._showOriginal ? "Your prompt: " : "Enhanced: ") + promptText(job, !!card._showOriginal);
+  } else if (toggle) toggle.remove();
   let meta = paramSummary(job);
+  const es = job.params && job.params.enhance_status;
+  if (es && !es.startsWith("enhanced")) meta += ` · prompt enhancement ${es}`;
   if (job.status === "failed" && sel) meta += ` · failed: ${job.error}`;
   if (job.status === "cancelled" && sel) meta += " · cancelled (partial result)";
   $(".meta", card).textContent = meta;
@@ -713,6 +741,83 @@ async function refresh() {
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Settings dialog
+// ---------------------------------------------------------------------------
+const llmConfigured = () => !!(state.settings.llm_url && state.settings.llm_model);
+
+function updateLlmWarning() {
+  const w = $("#llm-warning");
+  if (w) w.hidden = llmConfigured();
+}
+
+async function loadSettings() {
+  try { state.settings = await api("/api/settings"); } catch { /* keep the old values */ }
+  updateLlmWarning();
+}
+
+function fillModels(models, selected) {
+  const select = $("#llm-model");
+  const list = [...new Set([...(selected ? [selected] : []), ...models])];
+  select.replaceChildren(...(list.length ? list : [""]).map((m) => el("option", { value: m, text: m || "Load the list of models first" })));
+  select.value = selected || list[0] || "";
+}
+
+async function loadModels() {
+  const status = $("#llm-models-status"), btn = $("#llm-load");
+  const url = $("#llm-url").value.trim();
+  if (!url) { status.textContent = "Enter the API URL first."; return; }
+  btn.disabled = true; status.textContent = "Loading models…";
+  try {
+    const { models } = await api("/api/llm/models", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url, api_key: $("#llm-key").value || undefined }) });
+    fillModels(models, models.includes($("#llm-model").value) ? $("#llm-model").value : models[0]);
+    status.textContent = models.length ? `${models.length} model${models.length === 1 ? "" : "s"} available.` : "The API returned no models.";
+  } catch (e) {
+    status.textContent = e.message;
+  } finally { btn.disabled = false; }
+}
+
+function openSettings() {
+  const s = state.settings;
+  $("#llm-url").value = s.llm_url || "";
+  $("#llm-key").value = "";
+  $("#llm-key").placeholder = s.llm_has_key ? "Saved. Leave empty to keep it." : "";
+  const help = $("#llm-key-help");
+  help.replaceChildren(s.llm_has_key
+    ? el("button", { type: "button", class: "btn small ghost", onclick: async () => {
+        await saveSettings({ llm_api_key: "" }); openSettings(); } }, "Remove the saved key")
+    : document.createTextNode(s.llm_key_from_env ? "Using the key from LONGCAT_LLM_API_KEY." : "Stored on the server, never shown again."));
+  fillModels([], s.llm_model || "");
+  $("#llm-models-status").textContent = "";
+  $("#settings-error").hidden = true;
+  $("#settings").showModal();
+  if (s.llm_url) loadModels();
+}
+
+async function saveSettings(changes) {
+  state.settings = await api("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(changes) });
+  updateLlmWarning();
+}
+
+function setupSettings() {
+  $("#open-settings").addEventListener("click", openSettings);
+  $("#settings-cancel").addEventListener("click", () => $("#settings").close());
+  $("#llm-load").addEventListener("click", loadModels);
+  $("#settings-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const changes = { llm_url: $("#llm-url").value.trim(), llm_model: $("#llm-model").value };
+    if ($("#llm-key").value) changes.llm_api_key = $("#llm-key").value;
+    try {
+      await saveSettings(changes);
+      $("#settings").close();
+    } catch (err) {
+      const box = $("#settings-error"); box.textContent = err.message; box.hidden = false;
+    }
+  });
+}
+
 async function init() {
   const { modes } = await api("/api/modes");
   state.modes = modes;
@@ -720,6 +825,8 @@ async function init() {
   const saved = store.get("lcv.mode", null);
   const first = modes.find((m) => m.enabled) || modes[0];
   state.mode = saved && state.byId[saved] && state.byId[saved].enabled ? saved : first.id;
+  setupSettings();
+  await loadSettings();
   renderModes();
   renderForm();
   $("#form").addEventListener("submit", submit);

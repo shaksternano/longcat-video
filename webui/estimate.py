@@ -54,7 +54,8 @@ class Timings:
         """Expected duration of a whole stage, or None if this kind was never timed."""
         t = self.get(kind)
         if t is None:
-            return None
+            # An LLM call is short next to video generation; don't block the estimate on it.
+            return 15.0 * max(1, steps) if kind == "enhance" else None
         return t["sps"] * steps * t.get("ratio", 1.0) + t["overhead"]
 
 

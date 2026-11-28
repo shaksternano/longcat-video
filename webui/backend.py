@@ -28,6 +28,15 @@ class GpuBackend:
     def run(self, ctx: JobContext) -> None:
         self.runners[ctx.job.mode](ctx, self.models)
 
+    def loaded_id(self) -> str | None:
+        """The loaded model in plans.model_id() form, so the estimate knows when a load is skipped."""
+        from dataclasses import asdict
+
+        key = self.models.key
+        if key is None or key == "base":
+            return key
+        return "avatar:" + ",".join(f"{k}={v}" for k, v in asdict(key).items())
+
     def unload(self) -> bool:
         loaded = self.models.key is not None
         self.models.unload()
@@ -48,29 +57,39 @@ class FakeBackend:
         self.loaded: str | None = None
 
     def run(self, ctx: JobContext) -> None:
-        p = ctx.params
-        segments = int(p.get("num_segments", 1)) if ctx.job.mode != "interactive" else len(p["prompt_list"])
-        stages = ["Load model"] + [f"Segment {i + 1}/{segments}" for i in range(segments)]
+        from .plans import model_id, plan
+
+        stages = [dict(s, steps=self.steps if s["steps"] else 0) for s in plan(ctx.job.mode, ctx.params)]
         ctx.set_stages(stages)
-        ctx.stage("Load model")
-        time.sleep(self.step_delay * 4)
-        self.loaded = "fake-" + ("avatar" if ctx.job.mode.startswith("avatar") else "base")
         frames = []
-        for i in range(segments):
-            ctx.stage(stages[i + 1])
-            for s in range(self.steps + 1):
-                ctx.on_step(s, self.steps)
+        for i, s in enumerate(stages):
+            ctx.stage(s["label"])
+            if s["kind"].startswith("load:"):
+                want = model_id(ctx.job.mode, ctx.params)
+                if self.loaded != want:
+                    time.sleep(self.step_delay * 4)
+                    self.loaded = want
+                continue
+            if not s["steps"]:
+                time.sleep(self.step_delay)
+                continue
+            for step in range(s["steps"] + 1):
+                ctx.on_step(step, s["steps"])
                 time.sleep(self.step_delay)
             frames.extend(_test_frames(i, 24))
             save_mp4(np.stack(frames), ctx.path("result.mp4"), 24)
-            ctx.output("result.mp4", "Result", primary=True, partial=i < segments - 1)
+            ctx.output("result.mp4", "Result", primary=True, partial=i < len(stages) - 1)
+
+    def loaded_id(self) -> str | None:
+        return self.loaded
 
     def unload(self) -> bool:
         loaded, self.loaded = self.loaded is not None, None
         return loaded
 
     def status(self) -> dict:
-        return {"loaded_model": self.loaded, "gpu": {"name": "fake"}, "fake": True}
+        return {"loaded_model": self.loaded and self.loaded.split(":")[0].replace("base", "fake-base")
+                .replace("avatar", "fake-avatar"), "gpu": {"name": "fake"}, "fake": True}
 
 
 def _test_frames(seed: int, n: int) -> list[np.ndarray]:

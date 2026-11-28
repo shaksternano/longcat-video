@@ -161,7 +161,7 @@ def test_progress_is_reported(tmp_path):
         job = client.get(f"/api/jobs/{job_id}").json()
         if job["status"] == "running" and job["progress"].get("steps"):
             seen.add(job["progress"]["stage"])
-            assert job["progress"]["stages"] == ["Load model", "Segment 1/3", "Segment 2/3", "Segment 3/3"]
+            assert job["progress"]["stages"] == ["Load model", "Clip 1/3", "Clip 2/3", "Clip 3/3"]
         if job["status"] == "done":
             break
         time.sleep(0.02)
@@ -242,3 +242,55 @@ def test_unload_setting_from_ui_is_saved(tmp_path):
     assert client.post("/api/settings", json={"nope": 1}).status_code == 400
     assert client.post("/api/settings", json={"unload_after_min": 0}).json() == {"unload_after_min": None}
     assert JobStore(tmp_path).settings() == {"unload_after_min": 0}  # survives a restart
+
+
+def estimate(client, mode, params):
+    return client.post("/api/estimate", json={"mode": mode, "params": params}).json()
+
+
+def test_estimate_before_start_uses_earlier_runs(tmp_path):
+    client, store, _ = make(tmp_path, delay=0.02)
+    first = estimate(client, "t2v", {"prompt": "x"})
+    assert first["seconds"] is None and "Load model" in first["unknown_stages"]
+
+    wait(client, post(client, "t2v", {"prompt": "x"}).json()["id"])
+    again = estimate(client, "t2v", {"prompt": "y"})
+    assert again["seconds"] is not None and again["seconds"] > 0
+    assert again["runs"] == 1
+    assert again["includes_load"] is False  # the base model is still loaded
+    assert (tmp_path / "timings.json").is_file()
+
+    # Different settings have their own timings: no 720p refine has run yet.
+    assert estimate(client, "t2v", {"prompt": "y", "use_refine": True})["seconds"] is None
+    # The avatar model was never loaded or timed.
+    assert estimate(client, "avatar_single", {"prompt": "y", "stage_1": "at2v"})["seconds"] is None
+    # Fewer steps means a shorter estimate for the same kind of stage.
+    short = estimate(client, "t2v", {"prompt": "y", "distill_steps": 2})["seconds"]
+    assert short < again["seconds"]
+    # The prompt doesn't matter, so an empty one still gets an estimate.
+    assert estimate(client, "t2v", {"prompt": ""})["seconds"] == again["seconds"]
+    # An invalid form gives a reason instead of an estimate.
+    assert estimate(client, "t2v", {"prompt": "y", "height": 500})["reason"]
+
+
+def test_running_and_queued_jobs_get_time_estimates(tmp_path):
+    client, _, _ = make(tmp_path, delay=0.03)
+    wait(client, post(client, "long", {"prompt": "warm up", "num_segments": 2}).json()["id"])
+    a = post(client, "long", {"prompt": "x", "num_segments": 3}).json()
+    b = post(client, "long", {"prompt": "y", "num_segments": 2}).json()
+    wait(client, a["id"], until=("running",))
+    end = time.time() + 10
+    while time.time() < end:
+        jobs = {j["id"]: j for j in client.get("/api/jobs").json()["jobs"]}
+        ra, qb = jobs[a["id"]], jobs[b["id"]]
+        if ra["status"] == "running" and ra["eta_seconds"] is not None:
+            break
+        time.sleep(0.02)
+    assert ra["eta_seconds"] > 0
+    assert ra["stage_eta_seconds"] is not None and ra["stage_eta_seconds"] <= ra["eta_seconds"]
+    assert qb["status"] == "queued"
+    assert qb["start_in_seconds"] is not None and qb["duration_seconds"] > 0
+    assert qb["eta_seconds"] >= qb["start_in_seconds"]
+    wait(client, b["id"])
+    done = client.get(f"/api/jobs/{b['id']}").json()
+    assert "eta_seconds" not in done

@@ -128,6 +128,7 @@ function renderForm() {
   }
   renderReuseNote();
   applyVisibility();
+  scheduleEstimate(0);
   $("#submit").disabled = !mode.enabled;
   hideError();
 }
@@ -137,6 +138,40 @@ function onValue(name, value) {
   saveValues();
   applyVisibility();
   drawBoxes();
+  scheduleEstimate();
+}
+
+// ---- time estimate for the current form ---------------------------------------
+let estimateTimer = null, estimateSeq = 0;
+function scheduleEstimate(delay = 400) {
+  clearTimeout(estimateTimer);
+  estimateTimer = setTimeout(updateEstimate, delay);
+}
+
+async function updateEstimate() {
+  const box = $("#estimate");
+  const mode = state.byId[state.mode];
+  if (!mode || !mode.enabled) { box.hidden = true; return; }
+  const seq = ++estimateSeq;
+  let r;
+  try {
+    r = await api("/api/estimate", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: mode.id, params: state.values[mode.id] }) });
+  } catch { return; }
+  if (seq !== estimateSeq) return;  // a newer request is on its way
+  if (r.reason) { box.hidden = true; return; }
+  box.hidden = false;
+  if (r.seconds == null) {
+    box.replaceChildren(el("span", { text: "No earlier runs with these settings yet, so no time estimate. This run will be timed." }));
+    return;
+  }
+  const parts = [`~${fmtDuration(r.seconds)}`];
+  if (r.includes_load) parts.push("including loading the model");
+  const detail = [];
+  if (r.queue_wait) detail.push(`starts in ~${fmtDuration(r.queue_wait)} after the current queue`);
+  detail.push(`based on ${r.runs} earlier run${r.runs === 1 ? "" : "s"}`);
+  box.replaceChildren(el("span", { class: "est-main" }, "Estimated time: ", el("b", { text: parts.join(", ") })),
+    el("span", { class: "est-detail", text: detail.join(" · ") }));
 }
 
 function renderField(f) {
@@ -434,7 +469,7 @@ function overall(pr) {
   const n = (pr.stages || []).length;
   if (!n) return 0;
   const within = pr.steps ? pr.step / pr.steps : 0;
-  return Math.min(1, (pr.stage + within) / n);
+  return Math.min(1, Math.max(0, (pr.stage + within) / n));
 }
 
 function updateActiveCard(card, job) {
@@ -444,7 +479,11 @@ function updateActiveCard(card, job) {
   const now = Date.now() / 1000;
   let st;
   if (job.cancelling) st = "Cancelling…";
-  else if (job.status === "queued") st = job.queue_position ? `Queued · #${job.queue_position} in line` : "Queued";
+  else if (job.status === "queued") {
+    st = job.queue_position ? `Queued · #${job.queue_position} in line` : "Queued";
+    if (job.start_in_seconds != null) st += ` · starts in ~${fmtDuration(job.start_in_seconds)}`;
+    if (job.duration_seconds != null) st += ` · takes ~${fmtDuration(job.duration_seconds)}`;
+  }
   else st = `Running · ${fmtDuration(now - job.started_at)} elapsed`;
   $(".state", card).textContent = st;
   $(".cancel", card).disabled = !!job.cancelling;
@@ -460,10 +499,13 @@ function updateActiveCard(card, job) {
   if (pr.steps) text += ` · step ${pr.step}/${pr.steps}`;
   if (pr.detail) text += ` · ${pr.detail}`;
   $(".stage-text", card).textContent = text;
+  if (pr.sec_per_step && pr.steps) $(".stage-text", card).textContent += ` · ${pr.sec_per_step.toFixed(1)} s/step`;
   let eta = "";
   if (job.status === "running") {
-    eta = `${Math.round(frac * 100)}%`;
-    if (pr.sec_per_step && pr.steps) eta += ` · ${pr.sec_per_step.toFixed(1)} s/step · ~${fmtDuration((pr.steps - pr.step) * pr.sec_per_step)} left in stage`;
+    const parts = [`${Math.round(frac * 100)}%`];
+    if (job.stage_eta_seconds != null) parts.push(`stage: ~${fmtDuration(job.stage_eta_seconds)} left`);
+    parts.push(job.eta_seconds != null ? `total: ~${fmtDuration(job.eta_seconds)} left` : "total: estimating…");
+    eta = parts.join(" · ");
   }
   $(".eta", card).textContent = eta;
 
@@ -644,6 +686,8 @@ async function refresh() {
     renderActive(act);
     renderGallery(jobs.filter((j) => j.status !== "queued" && j.status !== "running"));
     renderStatus(status);
+    if (active || state.wasActive) updateEstimate();  // queue wait and timings change as jobs run
+    state.wasActive = active;
   } catch (e) {
     $("#status").replaceChildren(el("span", { class: "pill" }, "Server unreachable: ", el("b", { text: e.message })));
   }

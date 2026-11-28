@@ -11,6 +11,7 @@ from contextlib import contextmanager
 import torch
 
 from .jobs import JobContext
+from .plans import plan
 from .media import resize_all, save_mp4, to_pil, video_fps
 from .models import DEVICE, ModelManager, torch_gc
 from .spec import BASE_NEGATIVE_PROMPT
@@ -55,10 +56,6 @@ def _refine_loras(pipe):
         torch_gc()
 
 
-def _gen_label(p: dict, what: str) -> str:
-    return f"{what} (fast)" if p["use_distill"] else what
-
-
 def _load(ctx: JobContext, mm: ModelManager):
     ctx.stage("Load model")
     pipe = mm.base()
@@ -72,8 +69,7 @@ def _load(ctx: JobContext, mm: ModelManager):
 
 def run_t2v(ctx: JobContext, mm: ModelManager) -> None:
     p = ctx.params
-    gen_label = _gen_label(p, f"Generate {p['width']}x{p['height']}")
-    ctx.set_stages(["Load model", gen_label] + (["Refine to 720p"] if p["use_refine"] else []))
+    gen_label = ctx.set_stages(plan("t2v", p))[1]
     pipe = _load(ctx, mm)
     g = _generator(p["seed"])
 
@@ -100,8 +96,7 @@ def run_i2v(ctx: JobContext, mm: ModelManager) -> None:
     from diffusers.utils import load_image
 
     p = ctx.params
-    gen_label = _gen_label(p, f"Generate {p['resolution']}")
-    ctx.set_stages(["Load model", gen_label] + (["Refine to 720p"] if p["use_refine"] else []))
+    gen_label = ctx.set_stages(plan("i2v", p))[1]
     image = load_image(str(ctx.input("image")))
     pipe = _load(ctx, mm)
     g = _generator(p["seed"])
@@ -130,8 +125,7 @@ def run_vc(ctx: JobContext, mm: ModelManager) -> None:
     from diffusers.utils import load_video
 
     p = ctx.params
-    gen_label = _gen_label(p, f"Continue at {p['resolution']}")
-    ctx.set_stages(["Load model", gen_label] + (["Refine to 720p"] if p["use_refine"] else []))
+    gen_label = ctx.set_stages(plan("vc", p))[1]
     src = ctx.input("video")
     video = load_video(str(src))
     if not video:
@@ -183,9 +177,8 @@ def _run_segments(ctx: JobContext, mm: ModelManager, prompts: list[str]) -> None
     """Shared by long video (same prompt repeated) and interactive video (one prompt per clip)."""
     p = ctx.params
     n = len(prompts)
-    seg_labels = [f"Clip {i + 1}/{n}" for i in range(n)]
-    ref_labels = [f"Refine {i + 1}/{n}" for i in range(n)] if p["use_refine"] else []
-    ctx.set_stages(["Load model"] + seg_labels + ref_labels)
+    labels = ctx.set_stages(plan(ctx.job.mode, p))
+    seg_labels, ref_labels = labels[1:n + 1], labels[n + 1:]
     pipe = _load(ctx, mm)
     g = _generator(p["seed"])
     kw = _sampling(p)

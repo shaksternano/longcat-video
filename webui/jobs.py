@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Protocol
 
 from . import progress
+from .estimate import Timings
 
 log = logging.getLogger("webui")
 
@@ -127,12 +128,14 @@ class JobStore:
 class JobContext:
     """What a generator sees: its parameters, input files, and progress hooks."""
 
-    def __init__(self, job: Job, store: JobStore):
+    def __init__(self, job: Job, store: JobStore, timings: "Timings | None" = None):
         self.job = job
         self.store = store
+        self.timings = timings
         self.dir = store.dir(job.id)
         self.params = job.params
         self._step_times: list[float] = []
+        self._first_step: float | None = None
 
     def input(self, name: str) -> Path | None:
         fn = self.job.inputs.get(name)
@@ -147,20 +150,43 @@ class JobContext:
         return d
 
     # -- progress -----------------------------------------------------------
-    def set_stages(self, labels: list[str]) -> None:
-        self.job.progress = {"stages": labels, "stage": 0, "step": 0, "steps": 0,
+    def set_stages(self, plan: list[dict]) -> list[str]:
+        """Start progress tracking from a plan (see plans.py). Returns the stage labels."""
+        labels = [s["label"] for s in plan]
+        self.job.progress = {"stages": labels, "plan": plan, "stage": -1, "step": 0, "steps": 0,
                              "stage_started": time.time(), "sec_per_step": None, "detail": ""}
+        return labels
 
     def stage(self, label: str, detail: str = "") -> None:
         self.check_cancel()
+        self.finish_stage()
         p = self.job.progress
         stages = p.setdefault("stages", [])
         if label not in stages:
             stages.append(label)
+            p.setdefault("plan", []).append({"label": label, "kind": "", "steps": 0})
         p.update(stage=stages.index(label), step=0, steps=0, stage_started=time.time(),
                  sec_per_step=None, detail=detail)
         self._step_times = []
+        self._first_step = None
         log.info("[%s] %s %s", self.job.id, label, detail)
+
+    def finish_stage(self) -> None:
+        """Record how long the current stage took, for later time estimates."""
+        p = self.job.progress
+        idx = p.get("stage", -1)
+        plan = p.get("plan") or []
+        if self.timings is None or not 0 <= idx < len(plan) or not plan[idx]["kind"]:
+            return
+        kind = plan[idx]["kind"]
+        duration = time.time() - p["stage_started"]
+        if kind.startswith("load:") and duration < 3:
+            return  # the model was already loaded; don't drag the load average down
+        steps = p.get("steps") or 0
+        sps = None
+        if steps and self._first_step is not None and len(self._step_times) >= 2:
+            sps = (self._step_times[-1] - self._first_step) / max(1, p.get("step", 0))
+        self.timings.record(kind, duration, steps, sps)
 
     def detail(self, text: str) -> None:
         self.job.progress["detail"] = text
@@ -170,6 +196,7 @@ class JobContext:
         now = time.time()
         if done == 0:
             self._step_times = [now]
+            self._first_step = now
         else:
             self._step_times.append(now)
             ts = self._step_times[-10:]
@@ -203,6 +230,7 @@ class Backend(Protocol):
     def run(self, ctx: JobContext) -> None: ...
     def status(self) -> dict: ...
     def unload(self) -> bool: ...  # True if a model was loaded
+    def loaded_id(self) -> str | None: ...  # plans.model_id() of the loaded model
 
 
 UNLOAD = "__unload__"
@@ -214,6 +242,7 @@ class Worker(threading.Thread):
     def __init__(self, store: JobStore, backend: Backend, unload_after: float = 0):
         super().__init__(daemon=True, name="gpu-worker")
         self.store = store
+        self.timings = Timings(store.root / "timings.json")
         self.backend = backend
         self.unload_after = unload_after  # seconds idle before unloading; 0 keeps the model loaded
         self.queue: "queue.Queue[str]" = queue.Queue()
@@ -255,7 +284,7 @@ class Worker(threading.Thread):
             self.idle_since = time.time()
 
     def _run_job(self, job: Job) -> None:
-        ctx = JobContext(job, self.store)
+        ctx = JobContext(job, self.store, self.timings)
         self.current = job.id
         job.status = "running"
         job.started_at = time.time()
@@ -263,6 +292,7 @@ class Worker(threading.Thread):
         progress.set_listener(ctx.on_step)
         try:
             self.backend.run(ctx)
+            ctx.finish_stage()
             job.status = "done"
         except progress.Cancelled:
             job.status = "cancelled"

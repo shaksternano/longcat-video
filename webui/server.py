@@ -13,7 +13,9 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import UploadFile
 
+from .estimate import remaining_for, running_estimate
 from .jobs import Job, JobStore, Worker, new_job_id
+from .plans import model_id, plan
 from .spec import Mode, ValidationError, validate
 
 STATIC = Path(__file__).parent / "static"
@@ -25,10 +27,40 @@ def create_app(store: JobStore, worker: Worker, modes: list[Mode]) -> FastAPI:
     by_id = {m.id: m for m in modes}
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
-    def job_json(job: Job) -> dict:
+    def estimates() -> dict[str, dict]:
+        """Seconds left for the running job, and start time and duration for each queued one."""
+        out: dict[str, dict] = {}
+        t = worker.timings
+        loaded = worker.backend.loaded_id()
+        until_free: float | None = 0.0
+        running = store.get(worker.current) if worker.current else None
+        if running is not None:
+            stage_left, until_free = running_estimate(running.progress, t)
+            out[running.id] = {"eta": until_free, "stage_eta": stage_left}
+            loaded = model_id(running.mode, running.params)
+        queued = sorted((j for j in store.jobs.values() if j.status == "queued"), key=lambda j: j.created_at)
+        for job in queued:
+            try:
+                mid = model_id(job.mode, job.params)
+                duration = remaining_for(plan(job.mode, job.params), t, skip_load=mid == loaded)
+            except (KeyError, ValueError, TypeError):
+                mid, duration = None, None
+            out[job.id] = {"start_in": until_free, "eta": None if until_free is None or duration is None
+                           else until_free + duration, "duration": duration}
+            until_free = out[job.id]["eta"]
+            loaded = mid
+        return out
+
+    def job_json(job: Job, est: dict | None = None) -> dict:
         d = job.to_json()
         d["queue_position"] = worker.queue_position(job.id) if job.status == "queued" else None
         d["mode_label"] = by_id[job.mode].label if job.mode in by_id else job.mode
+        if job.status in ("queued", "running"):
+            e = (est if est is not None else estimates()).get(job.id, {})
+            d["eta_seconds"] = e.get("eta")
+            d["stage_eta_seconds"] = e.get("stage_eta")
+            d["start_in_seconds"] = e.get("start_in")
+            d["duration_seconds"] = e.get("duration")
         return d
 
     def get_job(job_id: str) -> Job:
@@ -75,7 +107,8 @@ def create_app(store: JobStore, worker: Worker, modes: list[Mode]) -> FastAPI:
 
     @app.get("/api/jobs")
     def list_jobs():
-        return {"jobs": [job_json(j) for j in store.list()]}
+        est = estimates()
+        return {"jobs": [job_json(j, est) for j in store.list()]}
 
     @app.get("/api/jobs/{job_id}")
     def read_job(job_id: str):
@@ -128,6 +161,44 @@ def create_app(store: JobStore, worker: Worker, modes: list[Mode]) -> FastAPI:
             job.inputs[name] = dest.name
         worker.submit(job)
         return job_json(job)
+
+    @app.post("/api/estimate")
+    async def estimate(request: Request):
+        """Expected run time for a form that hasn't been submitted, from earlier runs' timings."""
+        body = await request.json()
+        mode = by_id.get(str(body.get("mode", "")))
+        if mode is None:
+            raise HTTPException(400, "Unknown mode")
+        raw = dict(body.get("params") or {})
+        # Prompt text doesn't change the timing, so an empty prompt still gets an estimate.
+        for f in mode.fields:
+            if f.required and f.type in ("text", "textarea") and not str(raw.get(f.name) or "").strip():
+                raw[f.name] = "x\nx" if f.name == "prompts" else "x"
+        # Files don't change the timing either; pretend required ones are present.
+        files = {f.name: "x" + (f.accept[0] if f.accept else "") for f in mode.fields if f.type == "file"}
+        try:
+            params, _ = validate(mode, raw, files)
+        except ValidationError as e:
+            return {"seconds": None, "reason": str(e)}
+        stages = plan(mode.id, params)
+        t = worker.timings
+        # The model this job would find loaded: whatever the last queued or running job uses.
+        active = sorted((j for j in store.jobs.values() if j.status in ("queued", "running")),
+                        key=lambda j: j.created_at)
+        loaded = model_id(active[-1].mode, active[-1].params) if active else worker.backend.loaded_id()
+        skip_load = model_id(mode.id, params) == loaded
+        seconds = remaining_for(stages, t, skip_load=skip_load)
+        unknown = [s["label"] for s in stages if not (s["kind"].startswith("load:") and skip_load)
+                   and t.get(s["kind"]) is None]
+        runs = min((t.get(s["kind"]) or {}).get("n", 0) for s in stages
+                   if not (s["kind"].startswith("load:") and skip_load)) if not unknown else 0
+        est = estimates()
+        wait = 0.0
+        for j in active:
+            e = est.get(j.id, {}).get("eta")
+            wait = None if e is None or wait is None else max(wait, e)
+        return {"seconds": seconds, "includes_load": not skip_load, "unknown_stages": unknown,
+                "runs": runs, "queue_wait": wait if active else 0.0}
 
     @app.post("/api/jobs/{job_id}/cancel")
     def cancel(job_id: str):

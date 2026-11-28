@@ -14,6 +14,7 @@ import torch
 from .jobs import JobContext
 from .media import save_mp4, to_pil, to_uint8
 from .models import DEVICE, AvatarKey, ModelManager, torch_gc
+from .plans import avatar_key_fields, plan
 from .spec import AVATAR_NEGATIVE_PROMPT
 
 NUM_FRAMES = 93
@@ -22,21 +23,7 @@ SAMPLE_RATE = 16000
 
 
 def _model_key(p: dict, variant: str) -> AvatarKey:
-    version = p["model_version"]
-    distill = bool(p.get("use_distill"))
-    lora_path = (p.get("lora_path") or "").strip()
-    if not lora_path:
-        lora_path = "loraB/lora.safetensors" if version == "avatar-v1.6" else "lora/dmd_lora.safetensors"
-    return AvatarKey(
-        version=version,
-        variant=variant if version == "avatar-v1.0" else "",
-        use_distill=distill,
-        mix_steps=int(p.get("mix_steps", 0)) if distill else 0,
-        mix_alpha=float(p.get("mix_alpha", 0.0)) if distill and p.get("mix_steps") else 0.0,
-        lora_path=lora_path if distill and not p.get("mix_steps") else "",
-        lora_multiplier=float(p.get("lora_multiplier", 0.8)) if distill and not p.get("mix_steps") else 0.0,
-        use_int8=bool(p.get("use_int8")) and version != "avatar-v1.0",
-    )
+    return AvatarKey(**avatar_key_fields(p, variant))
 
 
 class _Settings:
@@ -85,10 +72,6 @@ def _separate(separator, path, duration: float) -> np.ndarray:
 def _pad_to(arr: np.ndarray, duration: float) -> np.ndarray:
     extra = math.ceil((duration - len(arr) / SAMPLE_RATE) * SAMPLE_RATE)
     return np.append(arr, np.zeros(extra, dtype=arr.dtype)) if extra > 0 else arr
-
-
-def _stages(s: _Settings) -> list[str]:
-    return ["Load model", "Process audio"] + [f"Segment {i + 1}/{s.segments}" for i in range(s.segments)]
 
 
 def _generate(ctx: JobContext, pipe, s: _Settings, embs_for, audio_track, image=None, masks=None,
@@ -147,7 +130,7 @@ def _generate(ctx: JobContext, pipe, s: _Settings, embs_for, audio_track, image=
 def run_avatar_single(ctx: JobContext, mm: ModelManager) -> None:
     p = ctx.params
     s = _Settings(p)
-    ctx.set_stages(_stages(s))
+    ctx.set_stages(plan(ctx.job.mode, p))
     ctx.stage("Load model")
     pipe, separator = mm.avatar(_model_key(p, "single"))
 
@@ -220,7 +203,7 @@ def run_avatar_multi(ctx: JobContext, mm: ModelManager) -> None:
 
     p = ctx.params
     s = _Settings(p)
-    ctx.set_stages(_stages(s))
+    ctx.set_stages(plan(ctx.job.mode, p))
     image = load_image(str(ctx.input("image")))
     masks, has_others = _masks(image.size, p.get("bbox"))
 

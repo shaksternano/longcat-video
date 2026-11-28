@@ -1,0 +1,244 @@
+"""API tests against the fake backend (no GPU or weights needed).
+
+Run with: .venv/bin/python -m pytest webui/tests
+"""
+
+import io
+import json
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from webui.backend import FakeBackend
+from webui.jobs import JobStore, Worker
+from webui.server import create_app
+from webui.spec import build_modes
+
+PNG = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+       b"\x00\x00\x00\rIDATx\x9cc\xf8\x0f\x00\x00\x01\x01\x00\x05\x18\xd8N\x00\x00\x00\x00IEND\xaeB`\x82")
+
+
+def make(tmp_path, delay=0.0, unload_after=0):
+    store = JobStore(tmp_path)
+    worker = Worker(store, FakeBackend(step_delay=delay, steps=3), unload_after=unload_after)
+    worker.start()
+    return TestClient(create_app(store, worker, build_modes())), store, worker
+
+
+def wait(client, job_id, until=("done", "failed", "cancelled"), timeout=20):
+    end = time.time() + timeout
+    while time.time() < end:
+        job = client.get(f"/api/jobs/{job_id}").json()
+        if job["status"] in until:
+            return job
+        time.sleep(0.05)
+    raise AssertionError(f"job {job_id} stuck in {job['status']}")
+
+
+def post(client, mode, params, files=None, **extra):
+    data = {"mode": mode, "params": json.dumps(params), **extra}
+    return client.post("/api/jobs", data=data, files=files or {})
+
+
+@pytest.fixture
+def app(tmp_path):
+    return make(tmp_path)
+
+
+def test_modes_lists_all_seven(app):
+    client, _, _ = app
+    ids = [m["id"] for m in client.get("/api/modes").json()["modes"]]
+    assert ids == ["t2v", "i2v", "vc", "long", "interactive", "avatar_single", "avatar_multi"]
+
+
+def test_t2v_runs_and_serves_video(app):
+    client, store, _ = app
+    r = post(client, "t2v", {"prompt": "a cat", "use_distill": True})
+    assert r.status_code == 200, r.text
+    job = wait(client, r.json()["id"])
+    assert job["status"] == "done"
+    assert job["params"]["height"] == 480 and job["params"]["width"] == 832  # defaults filled in
+    assert "num_inference_steps" not in job["params"]  # hidden when distill is on
+    out = job["outputs"][0]
+    assert out["primary"] and not out["partial"]
+    video = client.get(f"/files/{job['id']}/{out['file']}")
+    assert video.status_code == 200 and video.headers["content-type"] == "video/mp4"
+    assert video.content[4:8] == b"ftyp"
+    dl = client.get(f"/files/{job['id']}/{out['file']}?download=1")
+    assert "attachment" in dl.headers["content-disposition"]
+    ranged = client.get(f"/files/{job['id']}/{out['file']}", headers={"Range": "bytes=0-9"})
+    assert ranged.status_code == 206 and len(ranged.content) == 10
+
+
+@pytest.mark.parametrize("mode,params,files,message", [
+    ("t2v", {"prompt": ""}, None, "Prompt is required"),
+    ("t2v", {"prompt": "x", "height": 500}, None, "multiple of 16"),
+    ("t2v", {"prompt": "x", "num_inference_steps": 0, "use_distill": False}, None, "at least 1"),
+    ("i2v", {"prompt": "x"}, None, "Image is required"),
+    ("i2v", {"prompt": "x"}, {"image": ("a.gif", b"GIF89a", "image/gif")}, "unsupported file type"),
+    ("interactive", {"prompts": "only one"}, None, "at least two prompts"),
+    ("avatar_single", {"prompt": "x", "stage_1": "ai2v"}, {"audio": ("a.wav", b"RIFF", "audio/wav")},
+     "Reference image is required"),
+    ("avatar_multi", {"prompt": "x"}, {"image": ("a.png", PNG, "image/png")}, "at least one person"),
+    ("avatar_multi", {"prompt": "x", "bbox1": "1,2,3,4"},
+     {"image": ("a.png", PNG, "image/png"), "audio1": ("a.wav", b"RIFF", "audio/wav")}, "both people"),
+    ("avatar_multi", {"prompt": "x", "bbox1": "5,2,3,4", "bbox2": "1,2,3,4"},
+     {"image": ("a.png", PNG, "image/png"), "audio1": ("a.wav", b"RIFF", "audio/wav")}, "min < max"),
+])
+def test_validation(app, mode, params, files, message):
+    client, _, _ = app
+    r = post(client, mode, params, files)
+    assert r.status_code == 422
+    assert message in r.json()["detail"]
+
+
+def test_at2v_does_not_need_image(app):
+    client, _, _ = app
+    r = post(client, "avatar_single", {"prompt": "x", "stage_1": "at2v"},
+             {"audio": ("speech.mp3", b"ID3", "audio/mpeg")})
+    assert r.status_code == 200, r.text
+    assert r.json()["inputs"] == {"audio": "audio.mp3"}
+
+
+def test_avatar_multi_derives_bbox_and_disables_mix_for_v1_5(app):
+    client, _, _ = app
+    r = post(client, "avatar_multi",
+             {"prompt": "x", "model_version": "avatar-v1.5", "bbox1": "1, 2, 30, 40", "bbox2": "5,6,70,80"},
+             {"image": ("a.png", PNG, "image/png"), "audio2": ("b.wav", b"RIFF", "audio/wav")})
+    assert r.status_code == 200, r.text
+    p = r.json()["params"]
+    assert p["bbox"] == {"person1": [1, 2, 30, 40], "person2": [5, 6, 70, 80], "others": []}
+    assert p["mix_steps"] == 0
+
+
+def test_interactive_splits_prompts(app):
+    client, _, _ = app
+    r = post(client, "interactive", {"prompts": "first\n\n second \nthird"})
+    job = wait(client, r.json()["id"])
+    assert job["params"]["prompt_list"] == ["first", "second", "third"]
+    assert job["status"] == "done"
+
+
+def test_reuse_copies_inputs(app):
+    client, store, _ = app
+    r1 = post(client, "i2v", {"prompt": "x"}, {"image": ("cat.png", PNG, "image/png")})
+    first = wait(client, r1.json()["id"])
+    r2 = post(client, "i2v", {"prompt": "y"}, reuse_from=first["id"])
+    assert r2.status_code == 200, r2.text
+    second = r2.json()
+    assert second["inputs"] == {"image": "image.png"}
+    assert (store.dir(second["id"]) / "inputs" / "image.png").read_bytes() == PNG
+
+
+def test_file_serving_rejects_traversal_and_metadata(app):
+    client, _, _ = app
+    job = wait(client, post(client, "t2v", {"prompt": "x"}).json()["id"])
+    assert client.get(f"/files/{job['id']}/job.json").status_code == 404
+    assert client.get(f"/files/{job['id']}/../../etc/passwd").status_code == 404
+    assert client.get(f"/files/{job['id']}/%2e%2e/%2e%2e/etc/passwd").status_code == 404
+    assert client.get("/files/not-a-job/x.mp4").status_code == 404
+
+
+def test_cancel_running_and_queued(tmp_path):
+    client, _, _ = make(tmp_path, delay=0.05)
+    a = post(client, "long", {"prompt": "x", "num_segments": 10}).json()
+    b = post(client, "t2v", {"prompt": "y"}).json()
+    wait(client, a["id"], until=("running",))
+    assert client.get(f"/api/jobs/{b['id']}").json()["queue_position"] == 1
+    assert client.post(f"/api/jobs/{b['id']}/cancel").json()["status"] == "cancelled"
+    assert client.post(f"/api/jobs/{a['id']}/cancel").json()["cancelling"] is True
+    assert wait(client, a["id"])["status"] == "cancelled"
+    assert client.get(f"/api/jobs/{b['id']}").json()["status"] == "cancelled"
+
+
+def test_progress_is_reported(tmp_path):
+    client, _, _ = make(tmp_path, delay=0.05)
+    job_id = post(client, "long", {"prompt": "x", "num_segments": 3}).json()["id"]
+    seen = set()
+    end = time.time() + 20
+    while time.time() < end:
+        job = client.get(f"/api/jobs/{job_id}").json()
+        if job["status"] == "running" and job["progress"].get("steps"):
+            seen.add(job["progress"]["stage"])
+            assert job["progress"]["stages"] == ["Load model", "Segment 1/3", "Segment 2/3", "Segment 3/3"]
+        if job["status"] == "done":
+            break
+        time.sleep(0.02)
+    assert len(seen) >= 2
+    assert job["status"] == "done" and job["progress"] == {}
+
+
+def test_delete(app):
+    client, store, _ = app
+    job = wait(client, post(client, "t2v", {"prompt": "x"}).json()["id"])
+    assert client.delete(f"/api/jobs/{job['id']}").json() == {"ok": True}
+    assert not store.dir(job["id"]).exists()
+    assert client.get(f"/api/jobs/{job['id']}").status_code == 404
+
+
+def test_jobs_survive_restart(tmp_path):
+    client, store, _ = make(tmp_path)
+    job = wait(client, post(client, "t2v", {"prompt": "persist me"}).json()["id"])
+    # Simulate a crash mid-job for a second record.
+    (tmp_path / "20260101-000000-abcdef").mkdir()
+    (tmp_path / "20260101-000000-abcdef" / "job.json").write_text(json.dumps(
+        {"id": "20260101-000000-abcdef", "mode": "t2v", "params": {}, "inputs": {}, "status": "running"}))
+    client2, _, _ = make(tmp_path)
+    jobs = {j["id"]: j for j in client2.get("/api/jobs").json()["jobs"]}
+    assert jobs[job["id"]]["status"] == "done"
+    assert jobs[job["id"]]["params"]["prompt"] == "persist me"
+    assert jobs["20260101-000000-abcdef"]["status"] == "failed"
+    assert "Interrupted" in jobs["20260101-000000-abcdef"]["error"]
+
+
+def test_index_and_static(app):
+    client, _, _ = app
+    assert "LongCat-Video Studio" in client.get("/").text
+    assert client.get("/static/app.js").status_code == 200
+
+
+def test_unload_now(app):
+    client, _, _ = app
+    wait(client, post(client, "t2v", {"prompt": "x"}).json()["id"])
+    assert client.get("/api/status").json()["loaded_model"] == "fake-base"
+    assert client.post("/api/unload").json() == {"ok": True}
+    end = time.time() + 5
+    while client.get("/api/status").json()["loaded_model"] and time.time() < end:
+        time.sleep(0.05)
+    assert client.get("/api/status").json()["loaded_model"] is None
+
+
+def test_unload_refused_while_busy(tmp_path):
+    client, _, _ = make(tmp_path, delay=0.05)
+    job = post(client, "long", {"prompt": "x", "num_segments": 5}).json()
+    wait(client, job["id"], until=("running",))
+    assert client.post("/api/unload").status_code == 409
+    client.post(f"/api/jobs/{job['id']}/cancel")
+
+
+def test_unload_after_idle(tmp_path, monkeypatch):
+
+    client, _, worker = make(tmp_path, unload_after=0.2)
+    # Make the idle check run often instead of every 5 s.
+    real_get = worker.queue.get
+    monkeypatch.setattr(worker.queue, "get", lambda timeout=None: real_get(timeout=0.05))
+    wait(client, post(client, "t2v", {"prompt": "x"}).json()["id"])
+    end = time.time() + 5
+    while client.get("/api/status").json()["loaded_model"] and time.time() < end:
+        time.sleep(0.05)
+    status = client.get("/api/status").json()
+    assert status["loaded_model"] is None
+    assert status["unload_after_min"] > 0
+
+
+def test_unload_setting_from_ui_is_saved(tmp_path):
+    client, store, worker = make(tmp_path)
+    assert client.post("/api/settings", json={"unload_after_min": 30}).json() == {"unload_after_min": 30}
+    assert worker.unload_after == 1800
+    assert client.get("/api/status").json()["unload_after_min"] == 30
+    assert store.settings() == {"unload_after_min": 30}
+    assert client.post("/api/settings", json={"unload_after_min": -1}).status_code == 422
+    assert client.post("/api/settings", json={"nope": 1}).status_code == 400
+    assert client.post("/api/settings", json={"unload_after_min": 0}).json() == {"unload_after_min": None}
+    assert JobStore(tmp_path).settings() == {"unload_after_min": 0}  # survives a restart

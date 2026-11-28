@@ -1,0 +1,283 @@
+"""Job records, on-disk storage, and the single GPU worker thread."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import queue
+import secrets
+import shutil
+import threading
+import time
+import traceback
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Protocol
+
+from . import progress
+
+log = logging.getLogger("webui")
+
+ACTIVE = ("queued", "running")
+
+
+@dataclass
+class Job:
+    id: str
+    mode: str
+    params: dict
+    inputs: dict[str, str]  # field name -> filename inside inputs/
+    status: str = "queued"  # queued | running | done | failed | cancelled
+    created_at: float = field(default_factory=time.time)
+    started_at: float | None = None
+    finished_at: float | None = None
+    error: str | None = None
+    outputs: list[dict] = field(default_factory=list)  # [{file, label, primary, partial}]
+    progress: dict = field(default_factory=dict)
+    cancel_requested: bool = False
+
+    def to_json(self) -> dict:
+        d = asdict(self)
+        d.pop("cancel_requested")
+        d["cancelling"] = self.cancel_requested and self.status in ACTIVE
+        return d
+
+
+def new_job_id() -> str:
+    return time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
+
+
+class JobStore:
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.RLock()
+        self.jobs: dict[str, Job] = {}
+        self._load()
+
+    # -- server settings (changed from the UI, kept across restarts) -----------
+    def settings(self) -> dict:
+        try:
+            return json.loads((self.root / "settings.json").read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def save_settings(self, **values) -> None:
+        with self.lock:
+            data = {**self.settings(), **values}
+            tmp = self.root / "settings.json.tmp"
+            tmp.write_text(json.dumps(data, indent=2))
+            os.replace(tmp, self.root / "settings.json")
+
+    def _load(self) -> None:
+        for d in sorted(self.root.iterdir()):
+            meta = d / "job.json"
+            if not meta.is_file():
+                continue
+            try:
+                data = json.loads(meta.read_text())
+                data.pop("cancelling", None)
+                job = Job(**data)
+            except Exception as e:  # corrupt or foreign file: skip it
+                log.warning("skipping %s: %s", meta, e)
+                continue
+            if job.status in ACTIVE:
+                job.status = "failed"
+                job.error = "Interrupted: the server stopped before this job finished."
+                job.finished_at = job.finished_at or time.time()
+                job.progress = {}
+                for o in job.outputs:
+                    o["partial"] = False
+                self._write(job)
+            self.jobs[job.id] = job
+
+    def dir(self, job_id: str) -> Path:
+        return self.root / job_id
+
+    def _write(self, job: Job) -> None:
+        d = self.dir(job.id)
+        d.mkdir(parents=True, exist_ok=True)
+        tmp = d / "job.json.tmp"
+        tmp.write_text(json.dumps(job.to_json(), indent=2))
+        os.replace(tmp, d / "job.json")
+
+    def save(self, job: Job) -> None:
+        with self.lock:
+            self._write(job)
+
+    def add(self, job: Job) -> None:
+        with self.lock:
+            self.jobs[job.id] = job
+            self._write(job)
+
+    def get(self, job_id: str) -> Job | None:
+        return self.jobs.get(job_id)
+
+    def list(self) -> list[Job]:
+        with self.lock:
+            return sorted(self.jobs.values(), key=lambda j: j.created_at, reverse=True)
+
+    def delete(self, job_id: str) -> None:
+        with self.lock:
+            self.jobs.pop(job_id, None)
+            shutil.rmtree(self.dir(job_id), ignore_errors=True)
+
+
+class JobContext:
+    """What a generator sees: its parameters, input files, and progress hooks."""
+
+    def __init__(self, job: Job, store: JobStore):
+        self.job = job
+        self.store = store
+        self.dir = store.dir(job.id)
+        self.params = job.params
+        self._step_times: list[float] = []
+
+    def input(self, name: str) -> Path | None:
+        fn = self.job.inputs.get(name)
+        return self.dir / "inputs" / fn if fn else None
+
+    def path(self, name: str) -> Path:
+        return self.dir / name
+
+    def tmp_dir(self) -> Path:
+        d = self.dir / "tmp"
+        d.mkdir(exist_ok=True)
+        return d
+
+    # -- progress -----------------------------------------------------------
+    def set_stages(self, labels: list[str]) -> None:
+        self.job.progress = {"stages": labels, "stage": 0, "step": 0, "steps": 0,
+                             "stage_started": time.time(), "sec_per_step": None, "detail": ""}
+
+    def stage(self, label: str, detail: str = "") -> None:
+        self.check_cancel()
+        p = self.job.progress
+        stages = p.setdefault("stages", [])
+        if label not in stages:
+            stages.append(label)
+        p.update(stage=stages.index(label), step=0, steps=0, stage_started=time.time(),
+                 sec_per_step=None, detail=detail)
+        self._step_times = []
+        log.info("[%s] %s %s", self.job.id, label, detail)
+
+    def detail(self, text: str) -> None:
+        self.job.progress["detail"] = text
+
+    def on_step(self, done: int, total: int) -> None:
+        p = self.job.progress
+        now = time.time()
+        if done == 0:
+            self._step_times = [now]
+        else:
+            self._step_times.append(now)
+            ts = self._step_times[-10:]
+            if len(ts) >= 2:
+                p["sec_per_step"] = (ts[-1] - ts[0]) / (len(ts) - 1)
+        p["step"], p["steps"] = done, total
+        self.check_cancel()
+
+    def check_cancel(self) -> None:
+        if self.job.cancel_requested:
+            raise progress.Cancelled()
+
+    # -- outputs ------------------------------------------------------------
+    def output(self, file: str, label: str, primary: bool = False, partial: bool = False) -> None:
+        """Register (or update) an output file so the UI can show it."""
+        with self.store.lock:
+            outs = self.job.outputs
+            for o in outs:
+                if o["file"] == file:
+                    o.update(label=label, partial=partial, version=o.get("version", 0) + 1)
+                    break
+            else:
+                if primary:
+                    for o in outs:
+                        o["primary"] = False
+                outs.append({"file": file, "label": label, "primary": primary, "partial": partial, "version": 1})
+            self.store.save(self.job)
+
+
+class Backend(Protocol):
+    def run(self, ctx: JobContext) -> None: ...
+    def status(self) -> dict: ...
+    def unload(self) -> bool: ...  # True if a model was loaded
+
+
+UNLOAD = "__unload__"
+
+
+class Worker(threading.Thread):
+    """Runs jobs one at a time. All GPU work, including unloading, happens on this thread."""
+
+    def __init__(self, store: JobStore, backend: Backend, unload_after: float = 0):
+        super().__init__(daemon=True, name="gpu-worker")
+        self.store = store
+        self.backend = backend
+        self.unload_after = unload_after  # seconds idle before unloading; 0 keeps the model loaded
+        self.queue: "queue.Queue[str]" = queue.Queue()
+        self.current: str | None = None
+        self.idle_since = time.time()
+
+    def busy(self) -> bool:
+        return self.current is not None or any(j.status == "queued" for j in self.store.jobs.values())
+
+    def request_unload(self) -> None:
+        self.queue.put(UNLOAD)
+
+    def submit(self, job: Job) -> None:
+        self.store.add(job)
+        self.queue.put(job.id)
+
+    def queue_position(self, job_id: str) -> int | None:
+        ids = [j.id for j in sorted(self.store.jobs.values(), key=lambda j: j.created_at)
+               if j.status == "queued"]
+        return ids.index(job_id) + 1 if job_id in ids else None
+
+    def run(self) -> None:
+        while True:
+            try:
+                job_id = self.queue.get(timeout=5)
+            except queue.Empty:
+                if self.unload_after and time.time() - self.idle_since >= self.unload_after:
+                    if self.backend.unload():
+                        log.info("unloaded the model after %.0f min idle", self.unload_after / 60)
+                continue
+            if job_id == UNLOAD:
+                if not self.busy():
+                    self.backend.unload()
+                continue
+            job = self.store.get(job_id)
+            if job is None or job.status != "queued":
+                continue
+            self._run_job(job)
+            self.idle_since = time.time()
+
+    def _run_job(self, job: Job) -> None:
+        ctx = JobContext(job, self.store)
+        self.current = job.id
+        job.status = "running"
+        job.started_at = time.time()
+        self.store.save(job)
+        progress.set_listener(ctx.on_step)
+        try:
+            self.backend.run(ctx)
+            job.status = "done"
+        except progress.Cancelled:
+            job.status = "cancelled"
+        except Exception as e:
+            job.status = "failed"
+            job.error = f"{type(e).__name__}: {e}"
+            (ctx.dir / "error.log").write_text(traceback.format_exc())
+            log.exception("job %s failed", job.id)
+        finally:
+            progress.set_listener(None)
+            self.current = None
+            job.finished_at = time.time()
+            for o in job.outputs:
+                o["partial"] = False
+            job.progress = {}
+            shutil.rmtree(ctx.dir / "tmp", ignore_errors=True)
+            self.store.save(job)
+

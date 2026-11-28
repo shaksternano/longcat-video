@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LongCat-Video Studio</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%233b6cf6'/><path d='M12 9.5v13l11-6.5z' fill='white'/></svg>">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"><svg viewBox="0 0 32 32"><rect width="32" height="32" rx="7"/><path d="M12 9.5v13l11-6.5z"/></svg></span>
+      <h1>LongCat-Video Studio</h1>
+    </div>
+    <div class="status" id="status" aria-live="polite"></div>
+  </header>
+
+  <main class="layout">
+    <section class="panel form-panel" aria-label="New generation">
+      <nav class="modes" id="modes" aria-label="Generation mode"></nav>
+      <p class="mode-desc" id="mode-desc"></p>
+      <form id="form" novalidate>
+        <div id="reuse-note" class="reuse-note" hidden></div>
+        <div id="fields"></div>
+        <details class="advanced" id="advanced">
+          <summary>Advanced settings</summary>
+          <div id="advanced-fields"></div>
+        </details>
+        <div class="form-error" id="form-error" role="alert" hidden></div>
+        <div class="form-actions">
+          <button type="submit" class="btn primary" id="submit">Generate</button>
+          <button type="button" class="btn ghost" id="reset">Reset to defaults</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="results" aria-label="Jobs">
+      <div id="active-wrap" hidden>
+        <h2 class="section-title">In progress</h2>
+        <div id="active" class="active-list"></div>
+      </div>
+      <div class="gallery-head">
+        <h2 class="section-title">Videos</h2>
+        <div class="filters" id="filters" role="group" aria-label="Filter">
+          <button type="button" data-filter="all" class="chip on">All</button>
+          <button type="button" data-filter="done" class="chip">Finished</button>
+          <button type="button" data-filter="failed" class="chip">Failed</button>
+        </div>
+      </div>
+      <div id="gallery" class="gallery"></div>
+      <p class="empty" id="empty" hidden>Generated videos will appear here.</p>
+    </section>
+  </main>
+
+  <template id="tpl-active">
+    <article class="card active-card">
+      <div class="card-head">
+        <span class="badge mode"></span>
+        <span class="state"></span>
+        <span class="spacer"></span>
+        <button type="button" class="btn small ghost cancel">Cancel</button>
+      </div>
+      <p class="prompt"></p>
+      <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100"><div class="bar"></div></div>
+      <div class="progress-meta"><span class="stage-text"></span><span class="eta"></span></div>
+      <ol class="stages"></ol>
+      <div class="preview" hidden>
+        <video controls muted playsinline preload="metadata"></video>
+        <span class="preview-label">Preview so far</span>
+      </div>
+    </article>
+  </template>
+
+  <template id="tpl-card">
+    <article class="card video-card">
+      <div class="player">
+        <video controls playsinline preload="metadata"></video>
+        <div class="failed-box" hidden></div>
+      </div>
+      <div class="card-body">
+        <div class="card-head">
+          <span class="badge mode"></span>
+          <span class="when"></span>
+        </div>
+        <div class="outputs" role="group" aria-label="Outputs"></div>
+        <p class="prompt clamp"></p>
+        <p class="meta"></p>
+        <div class="card-actions">
+          <a class="btn small primary download" download>Download</a>
+          <button type="button" class="btn small ghost reuse">Reuse settings</button>
+          <button type="button" class="btn small ghost danger delete">Delete</button>
+        </div>
+      </div>
+    </article>
+  </template>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

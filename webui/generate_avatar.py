@@ -132,7 +132,8 @@ def run_avatar_single(ctx: JobContext, mm: ModelManager) -> None:
     s = _Settings(p)
     ctx.set_stages(plan(ctx.job.mode, p))
     ctx.stage("Load model")
-    pipe, separator = mm.avatar(_model_key(p, "single"))
+    with ctx.interruptible():
+        pipe, separator = mm.avatar(_model_key(p, "single"))
 
     ctx.stage("Process audio", detail="Separating vocals")
     audio = ctx.input("audio")
@@ -208,7 +209,8 @@ def run_avatar_multi(ctx: JobContext, mm: ModelManager) -> None:
     masks, has_others = _masks(image.size, p.get("bbox"))
 
     ctx.stage("Load model")
-    pipe, separator = mm.avatar(_model_key(p, "multi"))
+    with ctx.interruptible():
+        pipe, separator = mm.avatar(_model_key(p, "multi"))
 
     ctx.stage("Process audio", detail="Separating vocals")
     a1, a2 = ctx.input("audio1"), ctx.input("audio2")

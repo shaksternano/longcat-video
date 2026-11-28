@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import logging
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,16 @@ def torch_gc() -> None:
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
         torch.cuda.ipc_collect()
+
+
+@contextmanager
+def _keep_default_dtype():
+    """from_pretrained changes torch's default dtype while it runs; undo that if a load is cut short."""
+    dtype = torch.get_default_dtype()
+    try:
+        yield
+    finally:
+        torch.set_default_dtype(dtype)
 
 
 class ModelManager:
@@ -85,6 +96,10 @@ class ModelManager:
         if self.key == "base":
             return self.pipe
         self.unload()
+        with _keep_default_dtype():
+            return self._load_base()
+
+    def _load_base(self):
         from longcat_video.context_parallel import context_parallel_util
         from longcat_video.modules.longcat_video_dit import LongCatVideoTransformer3DModel
         from longcat_video.modules.scheduling_flow_match_euler_discrete import FlowMatchEulerDiscreteScheduler
@@ -101,7 +116,8 @@ class ModelManager:
         pipe.to(DEVICE)
         pipe.dit.load_lora(str(ck / "lora" / "cfg_step_lora.safetensors"), "cfg_step_lora")
         pipe.dit.load_lora(str(ck / "lora" / "refinement_lora.safetensors"), "refinement_lora")
-        self.pipe, self.key = pipe, "base"
+        self.pipe = pipe
+        self.key = "base"
         return pipe
 
     # -- avatar model ---------------------------------------------------------------
@@ -109,6 +125,10 @@ class ModelManager:
         if self.key == key:
             return self.pipe, self.vocal_separator
         self.unload()
+        with _keep_default_dtype():
+            return self._load_avatar(key)
+
+    def _load_avatar(self, key: AvatarKey):
         from audio_separator.separator import Separator
         from longcat_video.audio_process import get_audio_encoder, get_audio_feature_extractor
         from longcat_video.context_parallel import context_parallel_util

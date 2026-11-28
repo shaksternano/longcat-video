@@ -58,7 +58,8 @@ def _refine_loras(pipe):
 
 def _load(ctx: JobContext, mm: ModelManager):
     ctx.stage("Load model")
-    pipe = mm.base()
+    with ctx.interruptible():
+        pipe = mm.base()
     pipe._clear_cache()
     return pipe
 

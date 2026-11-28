@@ -216,6 +216,10 @@ class JobContext:
         if self.job.cancel_requested:
             raise progress.Cancelled()
 
+    def interruptible(self):
+        """Wrap a long call that never reaches check_cancel(), so Cancel still works during it."""
+        return progress.interruptible(lambda: self.job.cancel_requested)
+
     # -- outputs ------------------------------------------------------------
     def output(self, file: str, label: str, primary: bool = False, partial: bool = False) -> None:
         """Register (or update) an output file so the UI can show it."""
@@ -237,6 +241,7 @@ class Backend(Protocol):
     def run(self, ctx: JobContext) -> None: ...
     def status(self) -> dict: ...
     def unload(self) -> bool: ...  # True if a model was loaded
+    def free_unused(self) -> None: ...
     def loaded_id(self) -> str | None: ...  # plans.model_id() of the loaded model
 
 
@@ -347,4 +352,6 @@ class Worker(threading.Thread):
             job.progress = {}
             shutil.rmtree(ctx.dir / "tmp", ignore_errors=True)
             self.store.save(job)
+            if job.status != "done":
+                self.backend.free_unused()  # e.g. a half-loaded model
 

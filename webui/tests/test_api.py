@@ -578,3 +578,42 @@ def test_form_estimate_breaks_out_loading(tmp_path):
     assert e["seconds"] == pytest.approx(60 + 170 + 15) and e["runs"] == 1  # 15 s allowed for the LLM
     worker.backend.loaded = "base"
     assert estimate(client, "t2v", {})["load_seconds"] is None
+
+
+def test_cancel_while_the_model_is_loading(tmp_path):
+    client, _, worker = make(tmp_path, delay=5)  # the simulated load takes 20 s
+    job = post(client, "t2v", {"prompt": "x"}).json()
+    wait(client, job["id"], until=("running",))
+    time.sleep(0.3)
+    assert worker.backend.loaded is None
+    start = time.time()
+    client.post(f"/api/jobs/{job['id']}/cancel")
+    assert wait(client, job["id"], timeout=5)["status"] == "cancelled"
+    assert time.time() - start < 2
+    assert worker.backend.loaded is None
+
+
+def test_interrupt_spares_cleanup_code():
+    from webui.progress import Cancelled, interruptible
+
+    state = {"cancel": False, "cleaned": False}
+
+    class Resource:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.release()
+
+        def release(self):
+            state["cleaned"] = True
+
+    def work():
+        pass
+
+    with pytest.raises(Cancelled):
+        with interruptible(lambda: state["cancel"]):
+            with Resource():
+                state["cancel"] = True
+                work()
+    assert state["cleaned"]

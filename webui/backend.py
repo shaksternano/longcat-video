@@ -28,6 +28,11 @@ class GpuBackend:
     def run(self, ctx: JobContext) -> None:
         self.runners[ctx.job.mode](ctx, self.models)
 
+    def free_unused(self) -> None:
+        from .models import torch_gc
+
+        torch_gc()
+
     def loaded_id(self) -> str | None:
         """The loaded model in plans.model_id() form, so the estimate knows when a load is skipped."""
         from dataclasses import asdict
@@ -69,7 +74,11 @@ class FakeBackend:
             if s["kind"].startswith("load:"):
                 want = model_id(ctx.job.mode, ctx.params)
                 if self.loaded != want:
-                    time.sleep(self.step_delay * 4)
+                    self.loaded = None
+                    with ctx.interruptible():
+                        end = time.time() + self.step_delay * 4
+                        while time.time() < end:
+                            _nap()
                     self.loaded = want
                 continue
             if not s["steps"]:
@@ -82,6 +91,9 @@ class FakeBackend:
             save_mp4(np.stack(frames), ctx.path("result.mp4"), 24)
             ctx.output("result.mp4", "Result", primary=True, partial=i < len(stages) - 1)
 
+    def free_unused(self) -> None:
+        pass
+
     def loaded_id(self) -> str | None:
         return self.loaded
 
@@ -92,6 +104,10 @@ class FakeBackend:
     def status(self) -> dict:
         return {"loaded_model": self.loaded and self.loaded.split(":")[0].replace("base", "fake-base")
                 .replace("avatar", "fake-avatar"), "gpu": {"name": "fake"}, "fake": True}
+
+
+def _nap() -> None:
+    time.sleep(0.02)
 
 
 def _test_frames(seed: int, n: int) -> list[np.ndarray]:

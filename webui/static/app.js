@@ -32,6 +32,7 @@ const state = {
   mode: null,
   values: store.get("lcv.values", {}),   // {modeId: {field: value}}
   files: {},                             // {modeId: {field: File}}
+  audioDur: {},                          // {modeId: {field: seconds}}, read by the browser
   reuse: null,                           // {mode, jobId, inputs: {field: filename}}
   drawTarget: null,                      // bbox field being drawn
   fieldEls: {},
@@ -156,18 +157,22 @@ async function updateEstimate() {
   let r;
   try {
     r = await api("/api/estimate", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mode: mode.id, params: state.values[mode.id] }) });
+      body: JSON.stringify({ mode: mode.id, params: { ...state.values[mode.id], _audio_durations: state.audioDur[mode.id] || {} } }) });
   } catch { return; }
   if (seq !== estimateSeq) return;  // a newer request is on its way
   if (r.reason) { box.hidden = true; return; }
   box.hidden = false;
+  let length = null;
+  if (r.audio_seconds != null) length = `${r.segments} segment${r.segments === 1 ? "" : "s"} to cover ${r.audio_seconds.toFixed(1)} s of audio`;
+  else if (mode.id === "long" && r.segments) length = `${r.segments} clips, ${fmtDuration((93 + 80 * (r.segments - 1)) / 15)} of video`;
+  const lengthEl = length ? el("span", { class: "est-detail", text: length }) : null;
   if (r.seconds == null) {
-    box.replaceChildren(el("span", { text: "No earlier runs with these settings yet, so no time estimate. This run will be timed." }));
+    box.replaceChildren(...[lengthEl, el("span", { text: r.note || "No earlier runs with these settings yet, so no time estimate. This run will be timed." })].filter(Boolean));
     return;
   }
   const parts = [`~${fmtDuration(r.seconds)}`];
   if (r.includes_load) parts.push("including loading the model");
-  const detail = [];
+  const detail = length ? [length] : [];
   if (r.queue_wait) detail.push(`starts in ~${fmtDuration(r.queue_wait)} after the current queue`);
   detail.push(`based on ${r.runs} earlier run${r.runs === 1 ? "" : "s"}`);
   box.replaceChildren(el("span", { class: "est-main" }, "Estimated time: ", el("b", { text: parts.join(", ") })),
@@ -244,6 +249,7 @@ function setFile(f, file) {
   if (file) state.files[state.mode][f.name] = file;
   else {
     delete state.files[state.mode][f.name];
+    if (state.audioDur[state.mode]) delete state.audioDur[state.mode][f.name];
     if (state.reuse && state.reuse.mode === state.mode) delete state.reuse.inputs[f.name];
   }
   if (f.name === "image") { state.drawTarget = null; }
@@ -284,7 +290,15 @@ function renderFile(f) {
   } else if (f.kind === "video") {
     media = el("div", { class: "media" }, el("video", { src: cur.url, controls: true, muted: true, playsinline: true, preload: "metadata" }));
   } else {
-    media = el("div", { class: "media" }, el("audio", { src: cur.url, controls: true, preload: "metadata" }));
+    const mode = state.mode;
+    const audio = el("audio", { src: cur.url, controls: true, preload: "metadata" });
+    // The browser reads the clip's length, so the time estimate can work out the segments before upload.
+    audio.addEventListener("loadedmetadata", () => {
+      if (!isFinite(audio.duration)) return;
+      (state.audioDur[mode] = state.audioDur[mode] || {})[f.name] = audio.duration;
+      if (mode === state.mode) scheduleEstimate(0);
+    });
+    media = el("div", { class: "media" }, audio);
   }
   const box = el("div", { class: "file-preview", "data-url": cur.url, "data-own": cur.own ? "1" : undefined },
     media,
@@ -436,6 +450,7 @@ function reuseJob(job) {
   state.values[job.mode] = { ...modeValues(job.mode), ...vals };
   saveValues();
   state.files[job.mode] = {};
+  state.audioDur[job.mode] = {};
   state.reuse = { mode: job.mode, jobId: job.id, inputs: { ...job.inputs } };
   selectMode(job.mode);
   $(".form-panel").scrollIntoView({ behavior: "smooth", block: "start" });
@@ -456,6 +471,7 @@ function paramSummary(job) {
   if (p.model_version) bits.push(p.model_version.replace("avatar-", "Avatar "));
   if (p.width && p.height) bits.push(`${p.width}x${p.height}`);
   if (p.resolution) bits.push(p.resolution);
+  if (p.audio_seconds) bits.push(`${p.audio_seconds.toFixed(1)} s audio`);
   if (p.num_segments > 1) bits.push(`${p.num_segments} ${job.mode.startsWith("avatar") ? "segments" : "clips"}`);
   if (p.prompt_list) bits.push(`${p.prompt_list.length} clips`);
   if (p.use_distill) bits.push("fast");

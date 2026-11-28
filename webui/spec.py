@@ -118,7 +118,8 @@ def _resolution() -> Field:
 
 
 def _segments(default: int, label: str = "Segments", help: str = "") -> Field:
-    return Field("num_segments", label, "number", default=default, integer=True, min=1, max=40, help=help)
+    return Field("num_segments", label, "number", default=default, integer=True, min=1, max=40, help=help,
+                 show_if={"length_mode": "clips"})
 
 
 def _avatar_fields(single: bool) -> list[Field]:
@@ -157,7 +158,14 @@ def _avatar_fields(single: bool) -> list[Field]:
         Field("negative_prompt", "Negative prompt", "textarea", default=AVATAR_NEGATIVE_PROMPT, advanced=True,
               show_if={"use_distill": False}),
         _resolution(),
-        _segments(1, help="Each extra segment adds 80 frames (3.2 s at 25 fps, 5 s at 16 fps)."),
+        Field("length_mode", "Length", "select", default="audio", options=[
+            {"value": "audio", "label": "Match the audio length"},
+            {"value": "segments", "label": "Fixed number of segments"},
+        ], help="Matching the audio works out how many segments cover the whole clip."),
+        Field("num_segments", "Segments", "number", default=1, integer=True, min=1, max=40,
+              show_if={"length_mode": "segments"},
+              help="The first segment is 93 frames; each extra one adds 80 (3.2 s at 25 fps, 5 s at 16 fps). "
+                   "Audio beyond the video is cut off."),
         Field("use_distill", "Fast mode (distilled, 8 steps)", "checkbox", default=True,
               show_if={"model_version": ["avatar-v1.5", "avatar-v1.6"]},
               help="Uses the distillation LoRA. Steps and guidance are fixed at 8 and 1.0."),
@@ -199,6 +207,13 @@ def _check_t2v(p: dict, files: dict) -> None:
     for k in ("height", "width"):
         if p[k] % 16:
             raise ValidationError(f"{k} must be a multiple of 16")
+
+
+def _check_long(p: dict, files: dict) -> None:
+    if p["length_mode"] == "seconds":
+        from .plans import segments_for_seconds
+
+        p["num_segments"] = segments_for_seconds(p["duration_s"], 15)
 
 
 def _check_interactive(p: dict, files: dict) -> None:
@@ -278,9 +293,16 @@ def build_modes() -> list[Mode]:
         Mode("long", "Long video", "base",
              "Text to video, then repeated continuation with the same prompt (about 5.3 s per extra segment).", [
                  _prompt(),
-                 _segments(4, "Clips", help="Total clips: the first is 6.2 s, each extra clip adds 5.3 s at 15 fps."),
+                 Field("length_mode", "Length", "select", default="seconds", options=[
+                     {"value": "seconds", "label": "Target duration"},
+                     {"value": "clips", "label": "Number of clips"},
+                 ]),
+                 Field("duration_s", "Duration (seconds)", "number", default=30, min=6, max=600, step=1,
+                       show_if={"length_mode": "seconds"},
+                       help="Rounded up to whole clips: the first is 6.2 s, each extra clip adds 5.3 s (15 fps)."),
+                 _segments(4, "Clips", help="The first clip is 6.2 s; each extra clip adds 5.3 s at 15 fps."),
                  *_base_sampling(),
-             ]),
+             ], check=_check_long),
         Mode("interactive", "Interactive video", "base",
              "A long video where each clip follows its own prompt, continuing from the previous clip.", [
                  Field("prompts", "Prompts, one per clip", "textarea", required=True, rows=8,

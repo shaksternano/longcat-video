@@ -15,7 +15,8 @@ from starlette.datastructures import UploadFile
 
 from .estimate import remaining_for, running_estimate
 from .jobs import Job, JobStore, Worker, new_job_id
-from .plans import model_id, plan
+from .media import audio_duration
+from .plans import model_id, plan, resolve_length
 from .spec import Mode, ValidationError, validate
 
 STATIC = Path(__file__).parent / "static"
@@ -159,6 +160,14 @@ def create_app(store: JobStore, worker: Worker, modes: list[Mode]) -> FastAPI:
             else:
                 shutil.copyfile(reused[name], dest)
             job.inputs[name] = dest.name
+        try:
+            if params.get("length_mode") == "audio":
+                durations = {n: audio_duration(inputs_dir / fn) for n, fn in job.inputs.items()
+                             if n.startswith("audio")}
+                resolve_length(mode.id, params, durations)
+        except (ValueError, KeyError, OSError) as e:
+            shutil.rmtree(store.dir(job.id), ignore_errors=True)
+            return JSONResponse({"detail": str(e)}, status_code=422)
         worker.submit(job)
         return job_json(job)
 
@@ -170,6 +179,8 @@ def create_app(store: JobStore, worker: Worker, modes: list[Mode]) -> FastAPI:
         if mode is None:
             raise HTTPException(400, "Unknown mode")
         raw = dict(body.get("params") or {})
+        durations = {k: float(v) for k, v in (raw.pop("_audio_durations", None) or {}).items()
+                     if isinstance(v, (int, float)) and v > 0}
         # Prompt text doesn't change the timing, so an empty prompt still gets an estimate.
         for f in mode.fields:
             if f.required and f.type in ("text", "textarea") and not str(raw.get(f.name) or "").strip():
@@ -180,6 +191,17 @@ def create_app(store: JobStore, worker: Worker, modes: list[Mode]) -> FastAPI:
             params, _ = validate(mode, raw, files)
         except ValidationError as e:
             return {"seconds": None, "reason": str(e)}
+        extra: dict = {}
+        if params.get("length_mode") == "audio":
+            try:
+                resolve_length(mode.id, params, durations)
+            except KeyError:
+                return {"seconds": None, "note": "Add the audio to get a time estimate."}
+            except ValueError as e:
+                return {"seconds": None, "note": str(e)}
+            extra = {"segments": params["num_segments"], "audio_seconds": params["audio_seconds"]}
+        elif mode.id == "long":
+            extra = {"segments": params["num_segments"]}
         stages = plan(mode.id, params)
         t = worker.timings
         # The model this job would find loaded: whatever the last queued or running job uses.
@@ -198,7 +220,7 @@ def create_app(store: JobStore, worker: Worker, modes: list[Mode]) -> FastAPI:
             e = est.get(j.id, {}).get("eta")
             wait = None if e is None or wait is None else max(wait, e)
         return {"seconds": seconds, "includes_load": not skip_load, "unknown_stages": unknown,
-                "runs": runs, "queue_wait": wait if active else 0.0}
+                "runs": runs, "queue_wait": wait if active else 0.0, **extra}
 
     @app.post("/api/jobs/{job_id}/cancel")
     def cancel(job_id: str):

@@ -8,7 +8,46 @@ This module doesn't import torch, so the server can plan queued jobs cheaply.
 
 from __future__ import annotations
 
+import math
+
 LOAD = "Load model"
+NUM_FRAMES, COND_FRAMES = 93, 13  # every segment is 93 frames; each continuation reuses 13
+MAX_AUTO_SEGMENTS = 150
+
+
+def segments_for_seconds(seconds: float, fps: float) -> int:
+    """Fewest segments whose video covers ``seconds`` (the first gives 93 frames, each later one 80)."""
+    extra = max(0.0, seconds * fps - NUM_FRAMES)
+    return 1 + math.ceil(extra / (NUM_FRAMES - COND_FRAMES) - 1e-9)
+
+
+def avatar_fps(version: str) -> int:
+    return 16 if version == "avatar-v1.0" else 25
+
+
+def avatar_audio_seconds(mode: str, p: dict, durations: dict[str, float]) -> float:
+    """Length of the audio the avatar video is driven by, from the uploaded clips' durations."""
+    if mode == "avatar_single":
+        return durations["audio"]
+    present = [durations[k] for k in ("audio1", "audio2") if k in durations]
+    if not present:
+        raise KeyError("audio1")
+    if p.get("audio_type") == "add":
+        return sum(present)  # person 1 speaks, then person 2
+    return min(present)  # mixed together, cut to the shorter clip
+
+
+def resolve_length(mode: str, p: dict, durations: dict[str, float]) -> None:
+    """Fill in num_segments for "match the audio length". Raises ValueError if the audio is too long."""
+    if not mode.startswith("avatar") or p.get("length_mode", "segments") != "audio":
+        return
+    seconds = avatar_audio_seconds(mode, p, durations)
+    n = segments_for_seconds(seconds, avatar_fps(p["model_version"]))
+    if n > MAX_AUTO_SEGMENTS:
+        raise ValueError(f"The audio is {seconds:.0f} s long, which needs {n} segments; the limit is "
+                         f"{MAX_AUTO_SEGMENTS}. Trim the audio or set a number of segments.")
+    p["num_segments"] = n
+    p["audio_seconds"] = round(seconds, 2)
 REFINE_720 = "Refine to 720p"
 
 

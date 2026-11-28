@@ -69,3 +69,17 @@ def video_fps(path: Path) -> float:
     fps = cap.get(cv2.CAP_PROP_FPS)
     cap.release()
     return fps or 30.0
+
+
+def audio_duration(path: Path) -> float:
+    """Duration in seconds of an audio (or video) file, via ffprobe."""
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path)],
+        capture_output=True, text=True, timeout=30)
+    try:
+        seconds = float(out.stdout.strip())
+    except ValueError:
+        raise ValueError(f"Could not read the length of {Path(path).name}; is it a valid audio file?")
+    if seconds <= 0:
+        raise ValueError(f"{Path(path).name} is empty")
+    return seconds

@@ -95,7 +95,7 @@ def test_validation(app, mode, params, files, message):
 
 def test_at2v_does_not_need_image(app):
     client, _, _ = app
-    r = post(client, "avatar_single", {"prompt": "x", "stage_1": "at2v"},
+    r = post(client, "avatar_single", {"prompt": "x", "stage_1": "at2v", "length_mode": "segments"},
              {"audio": ("speech.mp3", b"ID3", "audio/mpeg")})
     assert r.status_code == 200, r.text
     assert r.json()["inputs"] == {"audio": "audio.mp3"}
@@ -104,7 +104,8 @@ def test_at2v_does_not_need_image(app):
 def test_avatar_multi_derives_bbox_and_disables_mix_for_v1_5(app):
     client, _, _ = app
     r = post(client, "avatar_multi",
-             {"prompt": "x", "model_version": "avatar-v1.5", "bbox1": "1, 2, 30, 40", "bbox2": "5,6,70,80"},
+             {"prompt": "x", "model_version": "avatar-v1.5", "bbox1": "1, 2, 30, 40", "bbox2": "5,6,70,80",
+              "length_mode": "segments"},
              {"image": ("a.png", PNG, "image/png"), "audio2": ("b.wav", b"RIFF", "audio/wav")})
     assert r.status_code == 200, r.text
     p = r.json()["params"]
@@ -142,7 +143,7 @@ def test_file_serving_rejects_traversal_and_metadata(app):
 
 def test_cancel_running_and_queued(tmp_path):
     client, _, _ = make(tmp_path, delay=0.05)
-    a = post(client, "long", {"prompt": "x", "num_segments": 10}).json()
+    a = post(client, "long", {"prompt": "x", "length_mode": "clips", "num_segments": 10}).json()
     b = post(client, "t2v", {"prompt": "y"}).json()
     wait(client, a["id"], until=("running",))
     assert client.get(f"/api/jobs/{b['id']}").json()["queue_position"] == 1
@@ -154,7 +155,7 @@ def test_cancel_running_and_queued(tmp_path):
 
 def test_progress_is_reported(tmp_path):
     client, _, _ = make(tmp_path, delay=0.05)
-    job_id = post(client, "long", {"prompt": "x", "num_segments": 3}).json()["id"]
+    job_id = post(client, "long", {"prompt": "x", "length_mode": "clips", "num_segments": 3}).json()["id"]
     seen = set()
     end = time.time() + 20
     while time.time() < end:
@@ -211,7 +212,7 @@ def test_unload_now(app):
 
 def test_unload_refused_while_busy(tmp_path):
     client, _, _ = make(tmp_path, delay=0.05)
-    job = post(client, "long", {"prompt": "x", "num_segments": 5}).json()
+    job = post(client, "long", {"prompt": "x", "length_mode": "clips", "num_segments": 5}).json()
     wait(client, job["id"], until=("running",))
     assert client.post("/api/unload").status_code == 409
     client.post(f"/api/jobs/{job['id']}/cancel")
@@ -263,7 +264,7 @@ def test_estimate_before_start_uses_earlier_runs(tmp_path):
     # Different settings have their own timings: no 720p refine has run yet.
     assert estimate(client, "t2v", {"prompt": "y", "use_refine": True})["seconds"] is None
     # The avatar model was never loaded or timed.
-    assert estimate(client, "avatar_single", {"prompt": "y", "stage_1": "at2v"})["seconds"] is None
+    assert estimate(client, "avatar_single", {"prompt": "y", "stage_1": "at2v", "length_mode": "segments"})["seconds"] is None
     # Fewer steps means a shorter estimate for the same kind of stage.
     short = estimate(client, "t2v", {"prompt": "y", "distill_steps": 2})["seconds"]
     assert short < again["seconds"]
@@ -275,9 +276,9 @@ def test_estimate_before_start_uses_earlier_runs(tmp_path):
 
 def test_running_and_queued_jobs_get_time_estimates(tmp_path):
     client, _, _ = make(tmp_path, delay=0.03)
-    wait(client, post(client, "long", {"prompt": "warm up", "num_segments": 2}).json()["id"])
-    a = post(client, "long", {"prompt": "x", "num_segments": 3}).json()
-    b = post(client, "long", {"prompt": "y", "num_segments": 2}).json()
+    wait(client, post(client, "long", {"prompt": "warm up", "length_mode": "clips", "num_segments": 2}).json()["id"])
+    a = post(client, "long", {"prompt": "x", "length_mode": "clips", "num_segments": 3}).json()
+    b = post(client, "long", {"prompt": "y", "length_mode": "clips", "num_segments": 2}).json()
     wait(client, a["id"], until=("running",))
     end = time.time() + 10
     while time.time() < end:
@@ -305,3 +306,62 @@ def test_timings_learn_steps_actually_run(tmp_path):
     assert t.stage("refine:720p", 50) == pytest.approx(280)
     assert t.stage("refine:720p", 100) == pytest.approx(540)  # twice the plan: 52 real steps
     assert Timings(tmp_path / "timings.json").get("refine:720p")["n"] == 1  # saved to disk
+
+
+def wav(seconds: float) -> bytes:
+    import numpy as np
+    import soundfile as sf
+
+    buf = io.BytesIO()
+    sf.write(buf, np.zeros(int(16000 * seconds), dtype=np.float32), 16000, format="WAV")
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("seconds,version,expected", [
+    (3.0, "avatar-v1.6", 1),     # 93 frames at 25 fps = 3.72 s fit in one segment
+    (3.72, "avatar-v1.6", 1),
+    (3.8, "avatar-v1.6", 2),
+    (10.0, "avatar-v1.6", 3),    # 250 frames: 93 + 80 * 2 = 253
+    (10.0, "avatar-v1.0", 2),    # 160 frames at 16 fps: 93 + 80 = 173
+])
+def test_avatar_length_matches_audio(app, seconds, version, expected):
+    client, _, _ = app
+    r = post(client, "avatar_single", {"prompt": "x", "stage_1": "at2v", "model_version": version},
+             {"audio": ("speech.wav", wav(seconds), "audio/wav")})
+    assert r.status_code == 200, r.text
+    p = r.json()["params"]
+    assert p["length_mode"] == "audio" and p["num_segments"] == expected
+    assert p["audio_seconds"] == pytest.approx(seconds, abs=0.01)
+
+
+@pytest.mark.parametrize("audio_type,expected_seconds", [("para", 4.0), ("add", 10.0)])
+def test_two_person_length_follows_audio_timing(app, audio_type, expected_seconds):
+    client, _, _ = app
+    r = post(client, "avatar_multi", {"prompt": "x", "audio_type": audio_type},
+             {"image": ("a.png", PNG, "image/png"), "audio1": ("a.wav", wav(4), "audio/wav"),
+              "audio2": ("b.wav", wav(6), "audio/wav")})
+    assert r.status_code == 200, r.text
+    assert r.json()["params"]["audio_seconds"] == pytest.approx(expected_seconds, abs=0.01)
+
+
+def test_unreadable_audio_is_rejected_and_cleaned_up(app):
+    client, store, _ = app
+    before = set(store.root.iterdir())
+    r = post(client, "avatar_single", {"prompt": "x", "stage_1": "at2v"}, {"audio": ("a.wav", b"RIFFjunk", "audio/wav")})
+    assert r.status_code == 422 and "valid audio" in r.json()["detail"]
+    assert set(store.root.iterdir()) == before
+
+
+def test_long_video_target_duration(app):
+    client, _, _ = app
+    r = post(client, "long", {"prompt": "x", "length_mode": "seconds", "duration_s": 30})
+    # 30 s at 15 fps = 450 frames: 93 + 80 * 5 = 493 covers it, 93 + 80 * 4 = 413 doesn't.
+    assert r.json()["params"]["num_segments"] == 6
+
+
+def test_estimate_uses_audio_length_from_the_browser(app):
+    client, _, _ = app
+    no_audio = estimate(client, "avatar_single", {"stage_1": "at2v"})
+    assert no_audio["seconds"] is None and "audio" in no_audio["note"]
+    e = estimate(client, "avatar_single", {"stage_1": "at2v", "_audio_durations": {"audio": 10.0}})
+    assert e["segments"] == 3 and e["audio_seconds"] == 10.0

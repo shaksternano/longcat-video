@@ -407,6 +407,21 @@ function applyVisibility() {
     if (show && field.advanced) advVisible++;
   }
   $("#advanced").hidden = advVisible === 0;
+  updatePromptRequired();
+}
+
+// Same rule as the server: the LLM can write the prompt when it's on, set up, and gets an image or audio.
+function promptOptional() {
+  const mode = state.byId[state.mode], vals = state.values[state.mode];
+  if (!mode.prompt_from_media || !vals.enhance_prompt || !llmConfigured()) return false;
+  const shown = (kinds) => mode.fields.some((f) => f.type === "file" && kinds.includes(f.kind) && visible(f, vals));
+  return (vals.enhance_send_image && shown(["image", "video"])) || (vals.enhance_send_audio && shown(["audio"]));
+}
+
+function updatePromptRequired() {
+  const fe = state.fieldEls.prompt;
+  const star = fe && fe.wrap.querySelector(".req");
+  if (star) star.hidden = promptOptional();
 }
 
 function renderReuseNote() {
@@ -752,6 +767,7 @@ const llmConfigured = () => !!(state.settings.llm_url && state.settings.llm_mode
 function updateLlmWarning() {
   const w = $("#llm-warning");
   if (w) w.hidden = llmConfigured();
+  updatePromptRequired();
 }
 
 async function loadSettings() {

@@ -77,6 +77,7 @@ class Mode:
             "description": self.description,
             "enabled": self.enabled,
             "disabled_reason": self.disabled_reason,
+            "prompt_from_media": self.prompt_from_media,
             "fields": [f.to_json() for f in self.fields],
         }
 

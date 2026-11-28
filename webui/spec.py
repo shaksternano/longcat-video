@@ -104,7 +104,7 @@ def _enhance(image: str = "", audio: bool = False) -> list[Field]:
     if audio:
         fields.append(Field("enhance_send_audio", "Send the audio to the LLM", "checkbox", default=False,
                             show_if={"enhance_prompt": True},
-                            help="Needs a model that accepts audio input, such as Gemma 4."))
+                            help="Needs a model that accepts audio input."))
     return fields
 
 

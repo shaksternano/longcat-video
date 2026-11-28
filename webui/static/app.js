@@ -586,11 +586,16 @@ function renderActive(jobs) {
     if (!card) {
       card = $("#tpl-active").content.firstElementChild.cloneNode(true);
       $(".cancel", card).addEventListener("click", async () => {
+        const cur = card._job;
+        const question = cur.status === "queued" ? "Cancel this queued job?"
+          : "Cancel this job? " + ((cur.outputs || []).length ? "The video made so far is kept, but the job can't be resumed." : "Its progress will be lost.");
+        if (!confirm(question)) return;
         try { await api(`/api/jobs/${job.id}/cancel`, { method: "POST" }); refresh(); } catch (e) { alert(e.message); }
       });
       state.activeCards.set(job.id, card);
     }
     if (list.children[idx] !== card) list.insertBefore(card, list.children[idx] || null);
+    card._job = job;
     updateActiveCard(card, job);
   });
 }

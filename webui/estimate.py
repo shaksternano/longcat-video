@@ -55,7 +55,12 @@ class Timings:
         t = self.get(kind)
         if t is None:
             # An LLM call is short next to video generation; don't block the estimate on it.
-            return 15.0 * max(1, steps) if kind == "enhance" else None
+            if kind == "enhance":
+                return 15.0 * max(1, steps)
+            if kind.startswith("load:"):  # a model never loaded here: assume it's like the ones that were
+                loads = [v["overhead"] for k, v in list(self.data.items()) if k.startswith("load:")]
+                return sum(loads) / len(loads) if loads else None
+            return None
         return t["sps"] * steps * t.get("ratio", 1.0) + t["overhead"]
 
 
@@ -64,14 +69,17 @@ def running_remaining(progress: dict, timings: Timings, now: float | None = None
     return running_estimate(progress, timings, now)[1]
 
 
-def running_estimate(progress: dict, timings: Timings,
-                     now: float | None = None) -> tuple[float | None, float | None]:
-    """(seconds left in the current stage, seconds left for the whole job). Either may be None."""
+def running_estimate(progress: dict, timings: Timings, now: float | None = None,
+                     skip_load: bool = False) -> tuple[float | None, float | None]:
+    """(seconds left in the current stage, seconds left for the whole job). Either may be None.
+
+    ``skip_load`` says the job's model is already loaded, so a load stage takes no time.
+    """
     now = now or time.time()
     plan = progress.get("plan") or []
     idx = progress.get("stage", 0)
     if idx < 0:  # set up but no stage started yet
-        return None, remaining_for(plan, timings)
+        return None, remaining_for(plan, timings, skip_load)
     if not plan or idx >= len(plan):
         return None, None
     cur = plan[idx]
@@ -82,11 +90,11 @@ def running_estimate(progress: dict, timings: Timings,
         # Live speed for the steps left, plus the usual time after the last step (decode, save).
         left = (steps - step) * sps + (t["overhead"] * 0.5 if t else 0.0)
     else:
-        whole = timings.stage(cur["kind"], cur["steps"])
+        whole = 0.0 if skip_load and cur["kind"].startswith("load:") else timings.stage(cur["kind"], cur["steps"])
         if whole is None:
             return None, None
         left = max(whole - elapsed, 0.0)
-    rest = remaining_for(plan[idx + 1:], timings)
+    rest = remaining_for(plan[idx + 1:], timings, skip_load)
     return left, None if rest is None else left + rest
 
 

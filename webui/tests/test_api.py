@@ -543,3 +543,38 @@ def test_empty_prompt_fails_the_job_if_the_llm_fails(tmp_path):
     client, _, _ = llm_app(tmp_path, fake=FakeLLM(status=500))
     job = wait(client, post(client, "i2v", {"prompt": ""}, {"image": ("p.png", _real_png(), "image/png")}).json()["id"])
     assert job["status"] == "failed" and "couldn't write one" in job["error"]
+
+
+def test_model_loading_is_estimated(tmp_path):
+    from webui.estimate import Timings, running_estimate
+    from webui.plans import load_kind, plan
+
+    t = Timings(tmp_path / "t.json")
+    p = {"width": 832, "height": 480, "use_distill": True}
+    prog = {"plan": plan("t2v", p), "stage": 0, "stage_started": 100.0}
+    assert running_estimate(prog, t, now=110.0) == (None, None)  # nothing was ever loaded
+
+    t.record("load:base", duration=60, steps=0, sec_per_step=None)
+    assert running_estimate(prog, t, now=110.0) == (pytest.approx(50), None)  # generation is still untimed
+    t.record(prog["plan"][1]["kind"], duration=170, steps=16, sec_per_step=10, planned_steps=16)
+    assert running_estimate(prog, t, now=110.0) == (pytest.approx(50), pytest.approx(220))
+    assert running_estimate(prog, t, now=110.0, skip_load=True) == (0.0, pytest.approx(170))
+
+    # Avatar checkpoints are timed separately; one never loaded borrows the known load times.
+    v16 = {"model_version": "avatar-v1.6"}
+    assert load_kind("avatar_single", v16) == "load:avatar-v1.6"
+    assert load_kind("avatar_single", {**v16, "use_int8": True}) == "load:avatar-v1.6:int8"
+    assert t.stage("load:avatar-v1.6", 0) == pytest.approx(60)
+
+
+def test_form_estimate_breaks_out_loading(tmp_path):
+    client, _, worker = make(tmp_path)
+    worker.timings.record("load:base", 60, 0, None)
+    e = estimate(client, "t2v", {})
+    assert e["seconds"] is None and e["load_seconds"] == pytest.approx(60)
+    assert e["unknown_stages"] == ["Generate 832x480 (fast)"]
+    worker.timings.record("t2v:832x480:distill", 170, 16, 10, 16)
+    e = estimate(client, "t2v", {})
+    assert e["seconds"] == pytest.approx(60 + 170 + 15) and e["runs"] == 1  # 15 s allowed for the LLM
+    worker.backend.loaded = "base"
+    assert estimate(client, "t2v", {})["load_seconds"] is None

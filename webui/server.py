@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import time
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -37,9 +38,10 @@ def create_app(store: JobStore, worker: Worker, modes: list[Mode]) -> FastAPI:
         until_free: float | None = 0.0
         running = store.get(worker.current) if worker.current else None
         if running is not None:
-            stage_left, until_free = running_estimate(running.progress, t)
+            mid = model_id(running.mode, running.params)
+            stage_left, until_free = running_estimate(running.progress, t, skip_load=mid == loaded)
             out[running.id] = {"eta": until_free, "stage_eta": stage_left}
-            loaded = model_id(running.mode, running.params)
+            loaded = mid
         queued = sorted((j for j in store.jobs.values() if j.status == "queued"), key=lambda j: j.created_at)
         for job in queued:
             try:
@@ -63,6 +65,8 @@ def create_app(store: JobStore, worker: Worker, modes: list[Mode]) -> FastAPI:
             d["stage_eta_seconds"] = e.get("stage_eta")
             d["start_in_seconds"] = e.get("start_in")
             d["duration_seconds"] = e.get("duration")
+            started = job.progress.get("stage_started")
+            d["stage_elapsed_seconds"] = max(0.0, time.time() - started) if started else None
         return d
 
     def get_job(job_id: str) -> Job:
@@ -268,16 +272,20 @@ def create_app(store: JobStore, worker: Worker, modes: list[Mode]) -> FastAPI:
         loaded = model_id(active[-1].mode, active[-1].params) if active else worker.backend.loaded_id()
         skip_load = model_id(mode.id, params) == loaded
         seconds = remaining_for(stages, t, skip_load=skip_load)
-        unknown = [s["label"] for s in stages if not (s["kind"].startswith("load:") and skip_load)
-                   and t.get(s["kind"]) is None]
+        loads = [s for s in stages if s["kind"].startswith("load:")]
+        load_seconds = None if skip_load else remaining_for(loads, t)
+        unknown = [s["label"] for s in stages if not (s in loads and skip_load)
+                   and t.stage(s["kind"], s["steps"]) is None]
+        # How many runs the estimate rests on: the least-timed generation stage.
         runs = min((t.get(s["kind"]) or {}).get("n", 0) for s in stages
-                   if not (s["kind"].startswith("load:") and skip_load)) if not unknown else 0
+                   if s not in loads and s["kind"] != "enhance")
         est = estimates()
         wait = 0.0
         for j in active:
             e = est.get(j.id, {}).get("eta")
             wait = None if e is None or wait is None else max(wait, e)
-        return {"seconds": seconds, "includes_load": not skip_load, "unknown_stages": unknown,
+        return {"seconds": seconds, "includes_load": not skip_load, "load_seconds": load_seconds,
+                "unknown_stages": unknown,
                 "runs": runs, "queue_wait": wait if active else 0.0, **extra}
 
     @app.post("/api/jobs/{job_id}/cancel")

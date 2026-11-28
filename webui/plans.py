@@ -104,6 +104,14 @@ def model_id(mode: str, p: dict) -> str:
     return "base"
 
 
+def load_kind(mode: str, p: dict) -> str:
+    """Timing key for loading a model. Checkpoints of different sizes are timed separately."""
+    if not mode.startswith("avatar"):
+        return "load:base"
+    kind = f"load:{p['model_version']}"
+    return kind + ":int8" if p.get("use_int8") and p["model_version"] != "avatar-v1.0" else kind
+
+
 def plan(mode: str, p: dict) -> list[dict]:
     stages = _plan(mode, p)
     if p.get("enhance_prompt"):
@@ -117,7 +125,7 @@ def _plan(mode: str, p: dict) -> list[dict]:
         s = avatar_settings(p)
         cfg = "distill" if s["distill"] else "cfg"
         res = p.get("resolution", "480p")
-        stages = [_stage(LOAD, "load:avatar"), _stage("Process audio", f"audio:{s['version']}")]
+        stages = [_stage(LOAD, load_kind(mode, p)), _stage("Process audio", f"audio:{s['version']}")]
         for i in range(s["segments"]):
             part = "first" if i == 0 else "cont"
             stages.append(_stage(f"Segment {i + 1}/{s['segments']}",

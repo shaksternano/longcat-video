@@ -168,11 +168,12 @@ async function updateEstimate() {
   else if (mode.id === "long" && r.segments) length = `${r.segments} clips, ${fmtDuration((93 + 80 * (r.segments - 1)) / 15)} of video`;
   const lengthEl = length ? el("span", { class: "est-detail", text: length }) : null;
   if (r.seconds == null) {
-    box.replaceChildren(...[lengthEl, el("span", { text: r.note || "No earlier runs with these settings yet, so no time estimate. This run will be timed." })].filter(Boolean));
+    box.replaceChildren(...[lengthEl, el("span", { text: (r.note || "No earlier runs with these settings yet, so no time estimate. This run will be timed.")
+      + (!r.note && r.load_seconds != null ? ` Loading the model takes ~${fmtDuration(r.load_seconds)}.` : "") })].filter(Boolean));
     return;
   }
   const parts = [`~${fmtDuration(r.seconds)}`];
-  if (r.includes_load) parts.push("including loading the model");
+  if (r.load_seconds != null) parts.push(`including ~${fmtDuration(r.load_seconds)} to load the model`);
   const detail = length ? [length] : [];
   if (r.queue_wait) detail.push(`starts in ~${fmtDuration(r.queue_wait)} after the current queue`);
   detail.push(`based on ${r.runs} earlier run${r.runs === 1 ? "" : "s"}`);
@@ -509,10 +510,14 @@ function paramSummary(job) {
   return bits.join(" · ");
 }
 
-function overall(pr) {
+function overall(job) {
+  const pr = job.progress || {};
   const n = (pr.stages || []).length;
   if (!n) return 0;
-  const within = pr.steps ? pr.step / pr.steps : 0;
+  let within = pr.steps ? pr.step / pr.steps : 0;
+  // Stages without steps, such as loading the model, move by time against their estimate.
+  const done = job.stage_elapsed_seconds, left = job.stage_eta_seconds;
+  if (!pr.steps && left != null && done + left > 0) within = Math.min(0.95, done / (done + left));
   return Math.min(1, Math.max(0, (pr.stage + within) / n));
 }
 
@@ -533,8 +538,8 @@ function updateActiveCard(card, job) {
   $(".cancel", card).disabled = !!job.cancelling;
 
   const bar = $(".progress", card);
-  const frac = job.status === "running" ? overall(pr) : 0;
-  bar.classList.toggle("indeterminate", job.status === "running" && !pr.steps && pr.stage === 0);
+  const frac = job.status === "running" ? overall(job) : 0;
+  bar.classList.toggle("indeterminate", job.status === "running" && !pr.steps && job.stage_eta_seconds == null && pr.stage === 0);
   $(".bar", bar).style.width = `${(frac * 100).toFixed(1)}%`;
   bar.setAttribute("aria-valuenow", Math.round(frac * 100));
 
@@ -547,7 +552,10 @@ function updateActiveCard(card, job) {
   let eta = "";
   if (job.status === "running") {
     const parts = [`${Math.round(frac * 100)}%`];
-    if (job.stage_eta_seconds != null) parts.push(`stage: ~${fmtDuration(job.stage_eta_seconds)} left`);
+    if (job.stage_eta_seconds >= 1) parts.push(`stage: ~${fmtDuration(job.stage_eta_seconds)} left`);
+    else if (!pr.steps && job.stage_elapsed_seconds != null) {
+      parts.push(`stage: ${fmtDuration(job.stage_elapsed_seconds)} so far` + (job.stage_eta_seconds != null ? ", almost done" : ""));
+    }
     parts.push(job.eta_seconds != null ? `total: ~${fmtDuration(job.eta_seconds)} left` : "total: estimating…");
     eta = parts.join(" · ");
   }

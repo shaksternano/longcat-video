@@ -504,3 +504,42 @@ def test_enhance_is_a_progress_stage(tmp_path):
             break
         time.sleep(0.01)
     assert {"Enhance prompt", "Load model"} <= seen
+
+
+
+def test_llm_writes_the_prompt_from_the_image(tmp_path):
+    client, _, fake = llm_app(tmp_path)
+    r = post(client, "i2v", {"prompt": ""}, {"image": ("p.png", _real_png(), "image/png")})
+    assert r.status_code == 200, r.text
+    job = wait(client, r.json()["id"])
+    assert job["status"] == "done"
+    assert job["params"]["original_prompt"] == "" and job["params"]["prompt"] == "A detailed scene."
+    assert job["params"]["enhance_status"] == "written by gemma-4"
+    parts = json.loads(fake.requests[-1].content)["messages"][1]["content"]
+    assert "no prompt" in parts[0]["text"] and parts[2]["type"] == "image_url"
+
+
+@pytest.mark.parametrize("mode,params,files,message", [
+    ("t2v", {"prompt": ""}, {}, "Prompt is required"),  # nothing to write it from
+    ("i2v", {"prompt": "", "enhance_prompt": False}, {"image": ("p.png", PNG, "image/png")}, "turn on Enhance"),
+    ("i2v", {"prompt": "", "enhance_send_image": False}, {"image": ("p.png", PNG, "image/png")}, "turn on sending"),
+    # Audio-only avatar: the audio must be sent.
+    ("avatar_single", {"prompt": "", "stage_1": "at2v", "length_mode": "segments"},
+     {"audio": ("s.wav", b"RIFF", "audio/wav")}, "turn on sending"),
+])
+def test_empty_prompt_rules(tmp_path, mode, params, files, message):
+    client, _, _ = llm_app(tmp_path)
+    r = post(client, mode, params, files)
+    assert r.status_code == 422 and message in r.json()["detail"]
+
+
+def test_empty_prompt_needs_an_llm(app):
+    client, _, _ = app
+    r = post(client, "i2v", {"prompt": ""}, {"image": ("p.png", PNG, "image/png")})
+    assert r.status_code == 422 and "no LLM" in r.json()["detail"]
+
+
+def test_empty_prompt_fails_the_job_if_the_llm_fails(tmp_path):
+    client, _, _ = llm_app(tmp_path, fake=FakeLLM(status=500))
+    job = wait(client, post(client, "i2v", {"prompt": ""}, {"image": ("p.png", _real_png(), "image/png")}).json()["id"])
+    assert job["status"] == "failed" and "couldn't write one" in job["error"]

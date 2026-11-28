@@ -454,7 +454,7 @@ function reuseJob(job) {
   const vals = {};
   for (const f of mode.fields) if (f.type !== "file" && f.name in job.params) vals[f.name] = job.params[f.name];
   // Start again from what the user typed, not the LLM's rewrite, so it isn't enhanced twice.
-  if (job.params.original_prompt) vals.prompt = job.params.original_prompt;
+  if ("original_prompt" in job.params) vals.prompt = job.params.original_prompt;
   if (job.params.original_prompt_list) vals.prompts = job.params.original_prompt_list.join("\n");
   state.values[job.mode] = { ...modeValues(job.mode), ...vals };
   saveValues();
@@ -476,7 +476,7 @@ function promptText(job, original = false) {
   return p.prompt || p.prompts || "";
 }
 
-const wasEnhanced = (job) => !!(job.params && (job.params.original_prompt || job.params.original_prompt_list));
+const wasEnhanced = (job) => !!(job.params && ("original_prompt" in job.params || job.params.original_prompt_list));
 
 function paramSummary(job) {
   const p = job.params || {};
@@ -608,7 +608,10 @@ function updateCard(card, job, force = false) {
   $(".prompt", card).textContent = promptText(job);
   const promptEl = $(".prompt", card);
   let toggle = $(".prompt-toggle", card);
-  if (wasEnhanced(job)) {
+  if (wasEnhanced(job) && job.params.original_prompt === "") {
+    if (toggle) toggle.remove();
+    promptEl.textContent = "Written by the LLM: " + promptText(job);
+  } else if (wasEnhanced(job)) {
     if (!toggle) {
       toggle = el("button", { type: "button", class: "chip prompt-toggle", onclick: () => {
         card._showOriginal = !card._showOriginal;

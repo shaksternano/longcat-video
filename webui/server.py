@@ -199,6 +199,12 @@ def create_app(store: JobStore, worker: Worker, modes: list[Mode]) -> FastAPI:
             params, keep = validate(mode, raw, names)
         except ValidationError as e:
             return JSONResponse({"detail": str(e)}, status_code=422)
+        if mode.prompt_from_media and not params.get("prompt"):
+            from .prompt_enhance import config_from_settings
+
+            if not config_from_settings(store.settings()).configured:
+                return JSONResponse({"detail": "Prompt is required: no LLM is set up in Settings to write one"},
+                                    status_code=422)
 
         job = Job(id=new_job_id(), mode=mode.id, params=params, inputs={})
         inputs_dir = store.dir(job.id) / "inputs"

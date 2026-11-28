@@ -175,7 +175,13 @@ def enhance(cfg: LLMConfig, mode: str, prompt: str, attachments: list[tuple[str,
     if not cfg.configured:
         raise EnhanceError("No LLM is set up (Settings)")
     system = _COMMON + "\n\n" + _MODE_GUIDE.get(mode, _MODE_GUIDE["t2v"])
-    text = f"User prompt:\n{prompt.strip()}"
+    if prompt.strip():
+        text = f"User prompt:\n{prompt.strip()}"
+    elif attachments:
+        text = ("The user gave no prompt. Write one from the attached media alone: describe what is shown "
+                "and the motion that would naturally happen, following the rules above.")
+    else:
+        raise EnhanceError("There is no prompt and nothing to write one from")
     if context:
         text = "Earlier steps, in order:\n" + "\n".join(f"{i + 1}. {c}" for i, c in enumerate(context)) \
                + "\n\n" + text

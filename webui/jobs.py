@@ -300,14 +300,19 @@ class Worker(threading.Thread):
         ctx.set_stages(plan(job.mode, job.params))
         ctx.stage(ENHANCE)
         cfg = pe.config_from_settings(self.store.settings())
+        empty = "prompt" in job.params and not job.params["prompt"].strip()
         if not cfg.configured:
+            if empty:
+                raise pe.EnhanceError("No prompt was given and no LLM is set up in Settings to write one")
             job.params["enhance_status"] = "skipped: no LLM is set up in Settings"
         else:
             ctx.detail(cfg.model)
             try:
                 pe.enhance_job(cfg, job.mode, job.params, ctx.input, transport=self.llm_transport)
-                job.params["enhance_status"] = f"enhanced by {cfg.model}"
+                job.params["enhance_status"] = (f"written by {cfg.model}" if empty else f"enhanced by {cfg.model}")
             except pe.EnhanceError as e:
+                if empty:
+                    raise pe.EnhanceError(f"No prompt was given and the LLM couldn't write one: {e}") from e
                 job.params["enhance_status"] = f"failed, used your prompt: {e}"
                 log.warning("[%s] prompt enhancement failed: %s", job.id, e)
         self.store.save(job)

@@ -66,6 +66,8 @@ class Mode:
     check: Callable[[dict, dict], None] | None = None
     enabled: bool = True
     disabled_reason: str = ""
+    # The prompt may be left empty when the LLM can write it from the uploaded image or audio.
+    prompt_from_media: bool = False
 
     def to_json(self) -> dict:
         return {
@@ -83,9 +85,11 @@ class Mode:
 # Shared field groups
 # ---------------------------------------------------------------------------
 
-def _prompt(default: str = "") -> Field:
-    return Field("prompt", "Prompt", "textarea", default=default, required=True, rows=4,
-                 help="Longer, more descriptive prompts give better results.")
+def _prompt(default: str = "", from_media: str = "") -> Field:
+    help = "Longer, more descriptive prompts give better results."
+    if from_media:
+        help += f" With Enhance prompt on, you can leave it empty and the LLM writes one from the {from_media}."
+    return Field("prompt", "Prompt", "textarea", default=default, required=True, rows=4, help=help)
 
 
 def _enhance(image: str = "", audio: bool = False) -> list[Field]:
@@ -169,7 +173,7 @@ def _avatar_fields(single: bool) -> list[Field]:
                        "y_min, x_min, y_max, x_max, separated by commas."),
         ]
     fields += [
-        _prompt(),
+        _prompt(from_media="image (and audio, if you send it)"),
         *_enhance(image="Send the reference image to the LLM", audio=True),
         Field("negative_prompt", "Negative prompt", "textarea", default=AVATAR_NEGATIVE_PROMPT, advanced=True,
               show_if={"use_distill": False}),
@@ -294,21 +298,21 @@ def build_modes() -> list[Mode]:
         ], check=_check_t2v),
         Mode("i2v", "Image to video", "base", "Animate a still image, guided by a prompt.", [
             Field("image", "Image", "file", required=True, accept=IMAGE_EXT, kind="image"),
-            _prompt(),
+            _prompt(from_media="image"),
             *_enhance(image="Send the image to the LLM"),
             _resolution(),
             *_base_sampling(),
-        ]),
+        ], prompt_from_media=True),
         Mode("vc", "Video continuation", "base", "Continue an existing video for another 80 frames.", [
             Field("video", "Video to continue", "file", required=True, accept=VIDEO_EXT, kind="video"),
-            _prompt(),
+            _prompt(from_media="video's last frame"),
             *_enhance(image="Send the video's last frame to the LLM"),
             _resolution(),
             Field("prepend_input", "Include the input video in the result", "checkbox", default=True),
             Field("num_cond_frames", "Conditioning frames", "number", default=13, integer=True, min=1, max=40,
                   advanced=True),
             *_base_sampling(),
-        ]),
+        ], prompt_from_media=True),
         Mode("long", "Long video", "base",
              "Text to video, then repeated continuation with the same prompt (about 5.3 s per extra segment).", [
                  _prompt(),
@@ -332,10 +336,10 @@ def build_modes() -> list[Mode]:
              ], check=_check_interactive),
         Mode("avatar_single", "Avatar: one person", "avatar",
              "A talking or singing person driven by an audio clip.", _avatar_fields(single=True),
-             check=_check_avatar_common),
+             check=_check_avatar_common, prompt_from_media=True),
         Mode("avatar_multi", "Avatar: two people", "avatar",
              "Two people in one image, each driven by their own audio clip.", _avatar_fields(single=False),
-             check=_check_avatar_multi),
+             check=_check_avatar_multi, prompt_from_media=True),
     ]
 
 
@@ -384,6 +388,16 @@ def _coerce(f: Field, raw: Any) -> Any:
     return v
 
 
+def llm_media(params: dict, files: dict) -> list[str]:
+    """Inputs the prompt enhancer will see, given the send toggles and the uploaded files."""
+    out = []
+    if params.get("enhance_send_image"):
+        out += [n for n in ("image", "video") if n in files]
+    if params.get("enhance_send_audio"):
+        out += [n for n in ("audio", "audio1", "audio2") if n in files]
+    return out
+
+
 def validate(mode: Mode, raw: dict, files: dict[str, str]) -> tuple[dict, dict[str, str]]:
     """Return (clean params, files to keep) or raise ValidationError.
 
@@ -415,7 +429,16 @@ def validate(mode: Mode, raw: dict, files: dict[str, str]) -> tuple[dict, dict[s
                                       f"use {', '.join(f.accept)}")
             kept[f.name] = name
         elif f.required and not str(params.get(f.name, "")).strip():
+            if f.name == "prompt" and mode.prompt_from_media:
+                continue  # checked below, once all files are known
             raise ValidationError(f"{f.label} is required")
+    if mode.prompt_from_media and not str(params.get("prompt", "")).strip():
+        params["prompt"] = ""
+        if not params.get("enhance_prompt"):
+            raise ValidationError("Prompt is required (or turn on Enhance prompt to have the LLM write one)")
+        if not llm_media(params, kept):
+            raise ValidationError("Prompt is required: with no prompt, the LLM needs the image or audio, "
+                                  "so turn on sending it")
     if mode.check:
         mode.check(params, kept)
     return params, kept

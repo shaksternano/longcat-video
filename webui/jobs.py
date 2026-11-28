@@ -186,7 +186,7 @@ class JobContext:
         sps = None
         if steps and self._first_step is not None and len(self._step_times) >= 2:
             sps = (self._step_times[-1] - self._first_step) / max(1, p.get("step", 0))
-        self.timings.record(kind, duration, steps, sps)
+        self.timings.record(kind, duration, steps, sps, planned_steps=plan[idx]["steps"])
 
     def detail(self, text: str) -> None:
         self.job.progress["detail"] = text

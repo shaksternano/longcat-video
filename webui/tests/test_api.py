@@ -294,3 +294,14 @@ def test_running_and_queued_jobs_get_time_estimates(tmp_path):
     wait(client, b["id"])
     done = client.get(f"/api/jobs/{b['id']}").json()
     assert "eta_seconds" not in done
+
+
+def test_timings_learn_steps_actually_run(tmp_path):
+    from webui.estimate import Timings
+
+    t = Timings(tmp_path / "timings.json")
+    # A refine planned for 50 steps that ran 26 (it skips half the schedule), 10 s/step, 20 s overhead.
+    t.record("refine:720p", duration=280, steps=26, sec_per_step=10, planned_steps=50)
+    assert t.stage("refine:720p", 50) == pytest.approx(280)
+    assert t.stage("refine:720p", 100) == pytest.approx(540)  # twice the plan: 52 real steps
+    assert Timings(tmp_path / "timings.json").get("refine:720p")["n"] == 1  # saved to disk

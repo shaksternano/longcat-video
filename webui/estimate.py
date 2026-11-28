@@ -25,17 +25,24 @@ class Timings:
         except (OSError, ValueError):
             self.data = {}
 
-    def record(self, kind: str, duration: float, steps: int, sec_per_step: float | None) -> None:
+    def record(self, kind: str, duration: float, steps: int, sec_per_step: float | None,
+               planned_steps: int = 0) -> None:
+        """``steps`` is what the denoising loop really ran; ``planned_steps`` is what the plan asked for.
+
+        They differ for the 720p refine, which skips the noisier half of the schedule.
+        """
         if duration <= 0:
             return
         sps = sec_per_step if steps and sec_per_step else (duration / steps if steps else 0.0)
         overhead = max(0.0, duration - sps * steps)
+        ratio = steps / planned_steps if steps and planned_steps else 1.0
         with self.lock:
             old = self.data.get(kind)
             if old:
                 sps = old["sps"] + ALPHA * (sps - old["sps"])
                 overhead = old["overhead"] + ALPHA * (overhead - old["overhead"])
-            self.data[kind] = {"sps": sps, "overhead": overhead, "n": (old or {}).get("n", 0) + 1}
+                ratio = old.get("ratio", 1.0) + ALPHA * (ratio - old.get("ratio", 1.0))
+            self.data[kind] = {"sps": sps, "overhead": overhead, "ratio": ratio, "n": (old or {}).get("n", 0) + 1}
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps(self.data, indent=2))
             os.replace(tmp, self.path)
@@ -48,7 +55,7 @@ class Timings:
         t = self.get(kind)
         if t is None:
             return None
-        return t["sps"] * steps + t["overhead"]
+        return t["sps"] * steps * t.get("ratio", 1.0) + t["overhead"]
 
 
 def running_remaining(progress: dict, timings: Timings, now: float | None = None) -> float | None:

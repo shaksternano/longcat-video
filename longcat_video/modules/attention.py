@@ -10,6 +10,12 @@ from .blocks import RMSNorm_FP32
 from ..block_sparse_attention.bsa_interface import flash_attn_bsa_3d
 from ..context_parallel.ulysses_wrapper import ulysses_wrapper
 
+try:
+    import flash_attn  # noqa: F401
+    _HAS_FLASH_ATTN2 = True
+except ImportError:
+    _HAS_FLASH_ATTN2 = False
+
 
 class Attention(nn.Module):
     def __init__(
@@ -77,6 +83,9 @@ class Attention(nn.Module):
                 softmax_scale=self.scale,
             )
             x = rearrange(x, "B S H D -> B H S D")
+        elif self.enable_flashattn2 and not _HAS_FLASH_ATTN2:
+            # flash-attn not installed (e.g. aarch64 / GB10): fall back to PyTorch SDPA
+            x = torch.nn.functional.scaled_dot_product_attention(q, k, v, scale=self.scale)
         elif self.enable_flashattn2:
             from flash_attn import flash_attn_func
             q = rearrange(q, "B H S D -> B S H D")
@@ -229,6 +238,17 @@ class MultiHeadCrossAttention(nn.Module):
                 max_seqlen_q=N,
                 max_seqlen_k=max(kv_seqlen),
             )[0]
+        elif self.enable_flashattn2 and not _HAS_FLASH_ATTN2:
+            # flash-attn not installed: per-sample PyTorch SDPA equivalent of the varlen call
+            outs = []
+            k_start = 0
+            for i, kv_len in enumerate(kv_seqlen):
+                qi = q[0, i * N:(i + 1) * N].transpose(0, 1)  # H N D
+                ki = k[0, k_start:k_start + kv_len].transpose(0, 1)
+                vi = v[0, k_start:k_start + kv_len].transpose(0, 1)
+                k_start += kv_len
+                outs.append(torch.nn.functional.scaled_dot_product_attention(qi, ki, vi).transpose(0, 1))
+            x = torch.cat(outs, dim=0)
         elif self.enable_flashattn2:
             from flash_attn import flash_attn_varlen_func
             x = flash_attn_varlen_func(

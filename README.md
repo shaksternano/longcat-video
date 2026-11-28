@@ -263,6 +263,25 @@ torchrun --nproc_per_node=2 run_demo_avatar_multi_audio_to_video.py --context_pa
 torchrun --nproc_per_node=2 run_demo_avatar_multi_audio_to_video.py --context_parallel_size=2 --checkpoint_dir=./weights/LongCat-Video-Avatar-1.6 --input_json=assets/avatar/multi_example_1.json --num_segments=5 --ref_img_index=10 --mask_frame_range=0 --use_distill --lora_path loraB/lora.safetensors --model_type avatar-v1.6 --mix_steps=4 --mix_alpha=1.0
 ```
 
+### Run the Web UI
+
+A browser UI for every mode in this README: text-to-video, image-to-video, video continuation, long video, interactive video, and one- and two-person avatars. You can upload images, videos and audio, follow each job's progress step by step, and play or download the results. Jobs wait in a queue and run one at a time on a single GPU. Finished videos are kept in `outputs_webui/` and are still listed after a restart.
+
+```shell
+pip install fastapi uvicorn python-multipart
+python -m webui            # then open http://127.0.0.1:7860
+```
+
+Options:
+
+- `--host 0.0.0.0` makes the UI reachable from other machines. There is no authentication.
+- `--port`, `--output-dir` set the port and the job folder.
+- `--base-ckpt`, `--avatar-ckpt-v1.0`, `--avatar-ckpt-v1.5`, `--avatar-ckpt-v1.6` point at the weights. Defaults are under `./weights/`. Avatar versions whose weights are missing are shown as unavailable.
+- `--unload-after MINUTES` frees GPU memory once the queue has been empty that long. The default is 10 minutes; `0` keeps the model loaded. You can also change it from the "Auto-unload" menu in the top bar, and the server remembers the last value. The "Unload model" button frees the memory right away.
+- `--fake` simulates generation without a GPU, for working on the UI.
+
+Only one model family stays loaded at a time, so switching between base and avatar modes, or changing an avatar's distillation settings, reloads the weights. Tests: `python -m pytest webui/tests`.
+
 ### Run Streamlit
 
 ```shell

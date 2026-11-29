@@ -22,8 +22,9 @@ class Cancelled(BaseException):
 
 
 # Functions that leave state behind if cut short: context managers and finalizers, and the avatar
-# model's LoRA switch, which changes several weights before recording which ones are active.
-_UNSAFE_NAMES = {"__enter__", "__exit__", "__del__", "set_lora_mix_step"}
+# models' LoRA switches, which change several weights before recording which ones are active.
+_UNSAFE_NAMES = {"__enter__", "__exit__", "__del__", "set_lora_mix_step", "swap_lora_weights"}
+_COMPILER = ("/torch/_inductor/", "/torch/fx/", "/torch/_dynamo/symbolic_convert.py")
 _LOGGING = logging.__file__  # its handlers release their locks in a ``finally``
 
 
@@ -34,7 +35,8 @@ def _unsafe_to_interrupt(frame) -> bool:
     while frame is not None:
         code = frame.f_code
         if (code.co_name in _UNSAFE_NAMES or code.co_filename == _LOGGING
-                or code.co_filename.startswith("<frozen importlib")):
+                or code.co_filename.startswith("<frozen importlib")
+                or any(part in code.co_filename for part in _COMPILER)):  # torch.compile
             return True
         frame = frame.f_back
     return False

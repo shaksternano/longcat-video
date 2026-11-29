@@ -12,10 +12,15 @@ from typing import Any
 
 import torch
 
+from .hardware import is_dgx_spark
+
 log = logging.getLogger("webui")
 
 DEVICE = "cuda"
 DTYPE = torch.bfloat16
+# Free memory needed to run LoRAs merged into the weights: a second copy of most weights (about 23 GB) and
+# what generating needs on top of the model (about 25 GB).
+MERGED_LORA_GB = 50
 
 
 @dataclass(frozen=True)
@@ -47,6 +52,44 @@ def _keep_default_dtype():
         torch.set_default_dtype(dtype)
 
 
+def available_gb() -> float:
+    """GPU memory that can still be allocated. The DGX Spark's is shared with the page cache, which is reclaimable."""
+    if is_dgx_spark():
+        import psutil
+
+        return psutil.virtual_memory().available / 2**30
+    return torch.cuda.mem_get_info()[0] / 2**30
+
+
+def move_to_device(module: torch.nn.Module) -> torch.nn.Module:
+    """``module.to(DEVICE)`` for weights that are memory-mapped from disk.
+
+    On the DGX Spark, CUDA copies from a memory-mapped file about 50x slower than from ordinary memory,
+    so each tensor is first copied out of the file.
+    """
+    if is_dgx_spark():
+        with torch.no_grad():
+            for t in [*module.parameters(), *module.buffers()]:
+                if t.device.type == "cpu":
+                    t.data = t.data.clone().to(DEVICE)
+    return module.to(DEVICE)
+
+
+def compile_blocks(dit: torch.nn.Module) -> None:
+    """torch.compile each transformer block. The first pass with a new video size compiles, which takes longer."""
+    if not configure_triton_ptxas():
+        log.info("not compiling the model: Triton can't compile for this GPU")
+        return
+    torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 128)
+    torch._dynamo.config.accumulated_cache_size_limit = max(
+        torch._dynamo.config.accumulated_cache_size_limit, 1024)
+    dit.enable_sdpa()
+    for block in dit.blocks:
+        block.compile(fullgraph=False, dynamic=False,
+                      options={"triton.cudagraphs": False, "epilogue_fusion": False,
+                               "emulate_precision_casts": True})
+
+
 class ModelManager:
     def __init__(self, base_ckpt: Path, avatar_ckpts: dict[str, Path], tmp_dir: Path):
         self.base_ckpt = Path(base_ckpt)
@@ -55,6 +98,7 @@ class ModelManager:
         self.key: Any = None
         self.pipe = None
         self.vocal_separator = None
+        self._shared = None  # (tokenizer, text encoder, VAE), the same for every model
 
     def describe(self) -> str | None:
         if self.key is None:
@@ -71,31 +115,45 @@ class ModelManager:
             s += ", int8"
         return s
 
-    def unload(self) -> None:
-        if self.pipe is None:
+    def unload(self, keep_shared: bool = False) -> None:
+        """Free the model. ``keep_shared`` keeps the parts that the next model also uses."""
+        if self.pipe is None and (keep_shared or self._shared is None):
             return
-        log.info("unloading %s", self.describe())
+        if self.pipe is not None:
+            log.info("unloading %s", self.describe())
         self.pipe = None
         self.vocal_separator = None
         self.key = None
+        if not keep_shared:
+            self._shared = None
         torch_gc()
 
     # -- shared text/vae components ------------------------------------------
     def _common(self):
+        if self._shared is not None:
+            return self._shared
         from transformers import AutoTokenizer, UMT5EncoderModel
         from longcat_video.modules.autoencoder_kl_wan import AutoencoderKLWan
 
         ck = self.base_ckpt
         tokenizer = AutoTokenizer.from_pretrained(ck, subfolder="tokenizer", torch_dtype=DTYPE)
-        text_encoder = UMT5EncoderModel.from_pretrained(ck, subfolder="text_encoder", torch_dtype=DTYPE)
-        vae = AutoencoderKLWan.from_pretrained(ck, subfolder="vae", torch_dtype=DTYPE)
-        return tokenizer, text_encoder, vae
+        text_encoder = move_to_device(UMT5EncoderModel.from_pretrained(
+            ck, subfolder="text_encoder", torch_dtype=DTYPE, low_cpu_mem_usage=True))
+        vae = move_to_device(AutoencoderKLWan.from_pretrained(ck, subfolder="vae", torch_dtype=DTYPE))
+        if is_dgx_spark():
+            vae.enable_conv2d()
+        vae.enable_decoder_fused_padding()
+        vae.enable_encoder_fused_padding()
+        vae.enable_decoder_cache_views()
+        vae.enable_encoder_cache_views()
+        self._shared = tokenizer, text_encoder, vae
+        return self._shared
 
     # -- base model ---------------------------------------------------------------
     def base(self):
         if self.key == "base":
             return self.pipe
-        self.unload()
+        self.unload(keep_shared=True)
         with _keep_default_dtype():
             return self._load_base()
 
@@ -113,7 +171,11 @@ class ModelManager:
             ck, subfolder="dit", cp_split_hw=context_parallel_util.get_optimal_split(1), torch_dtype=DTYPE)
         pipe = LongCatVideoPipeline(tokenizer=tokenizer, text_encoder=text_encoder, vae=vae,
                                     scheduler=scheduler, dit=dit)
+        move_to_device(dit)
         pipe.to(DEVICE)
+        dit.merge_loras = available_gb() > MERGED_LORA_GB
+        if dit.merge_loras:  # LoRAs that run as patched forwards stay eager
+            compile_blocks(dit)
         pipe.dit.load_lora(str(ck / "lora" / "cfg_step_lora.safetensors"), "cfg_step_lora")
         pipe.dit.load_lora(str(ck / "lora" / "refinement_lora.safetensors"), "refinement_lora")
         self.pipe = pipe
@@ -124,7 +186,7 @@ class ModelManager:
     def avatar(self, key: AvatarKey):
         if self.key == key:
             return self.pipe, self.vocal_separator
-        self.unload()
+        self.unload(keep_shared=True)
         with _keep_default_dtype():
             return self._load_avatar(key)
 
@@ -157,7 +219,7 @@ class ModelManager:
             else:
                 dit = LongCatVideoAvatarTransformer3DModel.from_pretrained(ck, subfolder="base_model",
                                                                            cp_split_hw=cp_split_hw, torch_dtype=DTYPE)
-            dit = dit.to(DEVICE)
+            dit = move_to_device(dit)
             if key.use_distill:
                 lora_kw = dict(lora_network_dim=128, lora_network_alpha=64)
                 if key.mix_steps > 0:
@@ -167,7 +229,14 @@ class ModelManager:
                         raise FileNotFoundError(f"Mixing LoRA not found: {missing}")
                     dit.load_lora(str(paths[0]), "dmd", multiplier=1.0, **lora_kw)
                     dit.load_lora(str(paths[1]), "opsd", multiplier=1.0, **lora_kw)
-                    dit.enable_lora_mix("dmd", "opsd", key.mix_alpha, key.mix_steps)
+                    # INT8 weights can't be merged into, and merging keeps a second copy of the weights
+                    merge = not key.use_int8 and available_gb() > MERGED_LORA_GB
+                    enable = dit.enable_merged_lora_mix if merge else dit.enable_lora_mix
+                    enable("dmd", "opsd", key.mix_alpha, key.mix_steps)
+                    if merge:
+                        torch_gc()
+                    else:
+                        log.info("not merging the LoRAs: INT8 weights, or less than %d GB free", MERGED_LORA_GB)
                 else:
                     lp = Path(key.lora_path)
                     lp = lp if lp.is_absolute() else ck / lp
@@ -176,7 +245,7 @@ class ModelManager:
                     dit.merge_lora(str(lp), lora_key="dmd", multiplier=key.lora_multiplier, **lora_kw)
             audio_model = ck / "whisper-large-v3"
 
-        audio_encoder = get_audio_encoder(str(audio_model), model_type).to(DEVICE)
+        audio_encoder = move_to_device(get_audio_encoder(str(audio_model), model_type))
         audio_feature_extractor = get_audio_feature_extractor(str(audio_model), model_type)
 
         sep_dir = ck / "vocal_separator"
@@ -191,7 +260,10 @@ class ModelManager:
         pipe = LongCatVideoAvatarPipeline(tokenizer=tokenizer, text_encoder=text_encoder, vae=vae,
                                           scheduler=scheduler, dit=dit, audio_encoder=audio_encoder,
                                           audio_feature_extractor=audio_feature_extractor, model_type=model_type)
+        move_to_device(dit)
         pipe.to(DEVICE)
+        if not key.use_int8 and not dit.active_loras:  # like above
+            compile_blocks(dit)
         self.pipe, self.vocal_separator, self.key = pipe, separator, key
         return pipe, separator
 
@@ -215,17 +287,20 @@ def base_checkpoint_problem(ck: Path) -> str | None:
     return f"missing {', '.join(missing)} in {ck}" if missing else None
 
 
-def configure_triton_ptxas() -> None:
+def configure_triton_ptxas() -> bool:
     """Use the CUDA toolkit's ptxas when Triton's bundled one doesn't know this GPU.
 
+    Returns whether Triton can compile for this GPU, which torch.compile needs too.
     The refinement LoRA runs block-sparse attention, a Triton kernel. Triton 3.5
     ships ptxas 12.8, which rejects newer GPUs such as the GB10 (sm_121a).
     """
     import shutil
     import subprocess
 
-    if os.environ.get("TRITON_PTXAS_PATH") or not torch.cuda.is_available():
-        return
+    if not torch.cuda.is_available():
+        return False
+    if os.environ.get("TRITON_PTXAS_PATH"):
+        return True
     major, minor = torch.cuda.get_device_capability()
     arch = f"sm_{major}{minor}"
 
@@ -240,17 +315,18 @@ def configure_triton_ptxas() -> None:
         import triton
         bundled = Path(triton.__file__).parent / "backends" / "nvidia" / "bin" / "ptxas"
     except ImportError:
-        return
+        return False
     if bundled.is_file() and supports(str(bundled)):
-        return
+        return True
     candidates = [os.path.join(os.environ.get("CUDA_HOME", "/usr/local/cuda"), "bin", "ptxas"),
                   "/usr/local/cuda/bin/ptxas", shutil.which("ptxas") or ""]
     for c in candidates:
         if c and os.path.isfile(c) and supports(c):
             os.environ["TRITON_PTXAS_PATH"] = c
             log.info("Triton's bundled ptxas does not support %s; using %s", arch, c)
-            return
-    log.warning("No ptxas supporting %s found; 720p refinement may fail. Set TRITON_PTXAS_PATH.", arch)
+            return True
+    log.warning("No ptxas supporting %s found; 720p refinement may fail and the models run uncompiled. Set TRITON_PTXAS_PATH.", arch)
+    return False
 
 
 def gpu_info() -> dict:

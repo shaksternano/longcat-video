@@ -1507,11 +1507,15 @@ class LongCatVideoAvatarPipeline:
             torch.distributed.barrier(group=context_parallel_util.get_cp_group())
 
 
-        if use_kv_cache:
-            cond_latents = latents[:, :, :num_cond_latents]
+        def build_kv_cache():
             self._cache_clean_latents(cond_latents, max_sequence_length, offload_kv_cache=offload_kv_cache, device=self.device, dtype=dit_dtype, \
                 audio_embs=audio_emb, num_cond_latents=num_cond_latents, num_ref_latents=num_ref_latents, ref_img_index=ref_img_index)
-            kv_cache_dict = self._get_kv_cache_dict()
+            return self._get_kv_cache_dict()
+
+        self.dit.set_lora_mix_step(0) # the previous call ended on the last step's LoRA
+        if use_kv_cache:
+            cond_latents = latents[:, :, :num_cond_latents]
+            kv_cache_dict = build_kv_cache()
             latents = latents[:, :, num_cond_latents:]
         else:
             kv_cache_dict = {}
@@ -1520,8 +1524,10 @@ class LongCatVideoAvatarPipeline:
             for i, t in enumerate(timesteps):
                 if self.interrupt:
                     continue
-                if self.dit.lora_mix_config is not None:
-                    self.dit.set_lora_mix_step(i)
+                if self.dit.set_lora_mix_step(i) and use_kv_cache:
+                    # the cache holds keys and values computed with the previous LoRA
+                    self.kv_cache_dict = kv_cache_dict = None
+                    kv_cache_dict = build_kv_cache()
 
                 self._current_timestep = t
 

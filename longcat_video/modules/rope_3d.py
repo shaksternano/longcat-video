@@ -58,6 +58,7 @@ class RotaryPositionalEmbedding(nn.Module):
         # We take the assumption that the longest side of grid will not larger than 512, i.e, 512 * 8 = 4098 input pixels
         self.base = 10000
         self.freqs_dict = {}
+        self.prepared = None # (grid_size, cos, sin), set outside of torch.compile
 
     def register_grid_size(self, grid_size):
         if grid_size not in self.freqs_dict:
@@ -96,6 +97,13 @@ class RotaryPositionalEmbedding(nn.Module):
 
         return freqs
 
+    @torch.no_grad()
+    def get_cos_sin(self, grid_size, device):
+        if grid_size not in self.freqs_dict:
+            self.register_grid_size(grid_size)
+        freqs_cis = self.freqs_dict[grid_size].to(device).float()
+        return freqs_cis.cos()[None, None], freqs_cis.sin()[None, None]
+
     def forward(self, q, k, grid_size):
         """3D RoPE.
 
@@ -106,14 +114,11 @@ class RotaryPositionalEmbedding(nn.Module):
             query and key with the same shape as input.
         """
 
-        if grid_size not in self.freqs_dict:
-            self.register_grid_size(grid_size)
-
-        freqs_cis = self.freqs_dict[grid_size].to(q.device)
+        if self.prepared is not None and self.prepared[0] == grid_size:
+            _, cos, sin = self.prepared
+        else:
+            cos, sin = self.get_cos_sin(grid_size, q.device)
         q_, k_ = q.float(), k.float()
-        freqs_cis = freqs_cis.float().to(q.device)
-        cos, sin = freqs_cis.cos(), freqs_cis.sin()
-        cos, sin = rearrange(cos, 'n d -> 1 1 n d'), rearrange(sin, 'n d -> 1 1 n d')
         q_ = (q_ * cos) + (rotate_half(q_) * sin)
         k_ = (k_ * cos) + (rotate_half(k_) * sin)
 

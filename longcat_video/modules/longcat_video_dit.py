@@ -12,7 +12,7 @@ from diffusers.models.modeling_utils import ModelMixin
 
 from safetensors.torch import load_file
 
-from .lora_utils import create_lora_network
+from .lora_utils import create_lora_network, merged_lora_weights, swap_lora_weights
 from ..context_parallel import context_parallel_util
 from .attention import Attention, MultiHeadCrossAttention
 from .blocks import TimestepEmbedder, CaptionEmbedder, PatchEmbed3D, FeedForwardSwiGLU, FinalLayer_FP32, LayerNorm_FP32, modulate_fp32
@@ -193,6 +193,7 @@ class LongCatVideoTransformer3DModel(
 
         self.lora_dict = {}
         self.active_loras = []
+        self._unmerged_weights = {}
     
     def load_lora(self, lora_path, lora_key, multiplier=1.0, lora_network_dim=128, lora_network_alpha=64):
         lora_network_state_dict_loaded = load_file(lora_path, device="cpu")
@@ -258,6 +259,9 @@ class LongCatVideoTransformer3DModel(
             raise ValueError(f"Cannot find module: {module_name}, error: {e}")
     
     def disable_all_loras(self):
+        swap_lora_weights(self, self._unmerged_weights)
+        self._unmerged_weights = {}
+
         for name, module in self.named_modules():
             if hasattr(module, 'org_forward'):
                 module.forward = module.org_forward
@@ -268,6 +272,23 @@ class LongCatVideoTransformer3DModel(
                 lora.to("cpu")
         
         self.active_loras.clear()
+
+    def enable_merged_lora(self, lora_key):
+        """Like enable_loras for one LoRA, but merges it into the weights, which runs faster.
+
+        The plain weights are kept, so disable_all_loras restores them exactly.
+        """
+        self.disable_all_loras()
+        merged = merged_lora_weights(self, [(self.lora_dict[lora_key], self.lora_dict[lora_key].multiplier)])
+        self._unmerged_weights = {name: self.get_submodule(name).weight.data for name in merged}
+        swap_lora_weights(self, merged)
+        self.active_loras.append(lora_key)
+
+    def enable_sdpa(self):
+        """Use PyTorch's attention instead of flash-attn, for torch.compile."""
+        for module in self.modules():
+            if hasattr(module, "enable_sdpa"):
+                module.enable_sdpa = True
 
     def enable_bsa(self,):
         for block in self.blocks:
@@ -331,6 +352,16 @@ class LongCatVideoTransformer3DModel(
             hidden_states = context_parallel_util.split_cp_2d(hidden_states, seq_dim_hw=(2, 3), split_hw=self.cp_split_hw)
             hidden_states = rearrange(hidden_states, "B T H W C -> B (T H W) C")
 
+        # RoPE tables, shared by the blocks
+        grid_size = (N_t, N_h, N_w)
+        if kv_cache_dict and num_cond_latents:
+            grid_size = (N_t + num_cond_latents, N_h, N_w)
+        prepared = self.blocks[0].attn.rope_3d.prepared
+        if prepared is None or prepared[0] != grid_size or prepared[1].device != hidden_states.device:
+            prepared = (grid_size, *self.blocks[0].attn.rope_3d.get_cos_sin(grid_size, hidden_states.device))
+            for block in self.blocks:
+                block.attn.rope_3d.prepared = prepared
+
         # blocks
         kv_cache_dict_ret = {}
         for i, block in enumerate(self.blocks):
@@ -340,7 +371,9 @@ class LongCatVideoTransformer3DModel(
                     (N_t, N_h, N_w), num_cond_latents, return_kv, kv_cache_dict.get(i, None), skip_crs_attn
                 )
             else:
-                block_outputs = block(
+                # block-sparse attention brings its own compiled kernels, so it bypasses block.compile()
+                run_block = block.forward if block.attn.enable_bsa else block
+                block_outputs = run_block(
                     hidden_states, encoder_hidden_states, t, y_seqlens,
                     (N_t, N_h, N_w), num_cond_latents, return_kv, kv_cache_dict.get(i, None), skip_crs_attn
                 )

@@ -196,3 +196,55 @@ def create_lora_network(
     )
     return network
 
+
+def lora_module_name(lora: LoRAModule) -> str:
+    return lora.lora_name.replace("lora___lorahyphen___", "").replace("___lorahyphen___", ".")
+
+
+def lora_delta(lora: LoRAModule, device) -> torch.Tensor:
+    """The fp32 weight change this LoRA makes at multiplier 1."""
+    down = lora.lora_down.weight.to(device=device, dtype=torch.float32)
+    if hasattr(lora.lora_up, "blocks"):
+        chunks = torch.chunk(down, len(lora.lora_up.blocks), dim=0)
+        delta = torch.cat([
+            block.weight.to(device=device, dtype=torch.float32) @ chunk
+            for block, chunk in zip(lora.lora_up.blocks, chunks)
+        ], dim=0)
+    else:
+        delta = lora.lora_up.weight.to(device=device, dtype=torch.float32) @ down
+    return delta * float(lora.alpha_scale.float().item())
+
+
+@torch.no_grad()
+def merged_lora_weights(model, weighted_networks, in_place=False) -> dict:
+    """{module name: weight with the LoRAs merged in}, for [(network, multiplier), ...].
+
+    Writes into new tensors, or into the model's own weights if ``in_place``. Only nn.Linear targets can be merged.
+    """
+    loras = defaultdict(list)
+    for network, multiplier in weighted_networks:
+        for lora in network.loras:
+            loras[lora_module_name(lora)].append((lora, multiplier))
+    weights = {}
+    for name in loras:
+        module = model.get_submodule(name)
+        if not isinstance(module, torch.nn.Linear):
+            raise TypeError(f"LoRA can only be merged into Linear, got {module.__class__.__name__}: {name}")
+        weights[name] = module.weight.data
+    # all outputs are allocated before any temporary, which would otherwise fragment the GPU memory
+    merged = weights if in_place else {name: torch.empty_like(weight) for name, weight in weights.items()}
+    for name, items in loras.items():
+        total = weights[name].to(torch.float32)
+        if total is weights[name]:
+            total = total.clone()
+        for lora, multiplier in items:
+            if multiplier:
+                total += multiplier * lora_delta(lora, total.device)
+        merged[name].copy_(total)
+    return merged
+
+
+def swap_lora_weights(model, weights: dict) -> None:
+    """Point the named Linear modules at other weights, without copying them."""
+    for name, weight in weights.items():
+        model.get_submodule(name).weight.data = weight

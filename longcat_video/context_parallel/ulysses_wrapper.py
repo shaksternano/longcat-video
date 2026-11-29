@@ -152,6 +152,9 @@ def ulysses_a2a_out(output):
 
 def ulysses_wrapper(func):
     def wrapper(self, query, key, value, shape):
+        if context_parallel_util.get_cp_size() == 1:
+            return func(self, query, key, value, shape) # nothing to exchange, and no graph breaks for torch.compile
+
         # Apply ulysses_a2a_in before the function call, gather sequence and split head
         query, key, value = ulysses_a2a_in(query, key, value)
         output = func(self, query, key, value, shape)        

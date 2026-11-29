@@ -43,6 +43,7 @@ class Attention(nn.Module):
         self.enable_flashattn3 = enable_flashattn3
         self.enable_flashattn2 = enable_flashattn2
         self.enable_xformers = enable_xformers
+        self.enable_sdpa = False # unlike flash-attn, PyTorch's attention doesn't break the graph for torch.compile
         self.enable_bsa = enable_bsa
         self.bsa_params = bsa_params
         self.cp_split_hw = cp_split_hw
@@ -76,6 +77,8 @@ class Attention(nn.Module):
             latent_shape_q = (Tq, H, W)
             latent_shape_k = (Tk, H, W)
             x = flash_attn_bsa_3d(q, k, v, latent_shape_q, latent_shape_k, **self.bsa_params)
+        elif self.enable_sdpa:
+            x = torch.nn.functional.scaled_dot_product_attention(q, k, v, scale=self.scale)
         elif self.enable_flashattn3:
             from flash_attn_interface import flash_attn_func
             q = rearrange(q, "B H S D -> B S H D").contiguous()
@@ -312,6 +315,7 @@ class SingleStreamAttention(nn.Module):
         self.enable_flashattn3 = enable_flashattn3
         self.enable_flashattn2 = enable_flashattn2
         self.enable_xformers = enable_xformers
+        self.enable_sdpa = False # unlike flash-attn, PyTorch's attention doesn't break the graph for torch.compile
 
         self.q_linear = nn.Linear(dim, dim, bias=qkv_bias)
         self.q_norm = RMSNorm_FP32(self.head_dim, eps=eps) if qk_norm else nn.Identity()
@@ -399,7 +403,9 @@ class SingleStreamAttention(nn.Module):
         # the sequence length, H the number of heads, and K the embeding size per head
         
 
-        if self.enable_flashattn3:
+        if self.enable_sdpa:
+            x = torch.nn.functional.scaled_dot_product_attention(q, encoder_k, encoder_v, scale=self.scale)
+        elif self.enable_flashattn3:
             from flash_attn_interface import flash_attn_func
             q = rearrange(q, "B H S D -> B S H D").contiguous()
             encoder_k = rearrange(encoder_k, "B H S D -> B S H D").contiguous()

@@ -59,6 +59,7 @@ class RotaryPositionalEmbedding(nn.Module):
         # We take the assumption that the longest side of grid will not larger than 512, i.e, 512 * 8 = 4098 input pixels
         self.base = 10000
         self.freqs_dict = {}
+        self.prepared = None # (grid_size, frame_index, num_ref_latents, cos, sin), set outside of torch.compile
 
     def clear_gpu_cache(self):
         self._gpu_cos_sin_cache.clear()
@@ -104,6 +105,31 @@ class RotaryPositionalEmbedding(nn.Module):
 
         return freqs
 
+    @torch.no_grad()
+    def get_cos_sin(self, grid_size, device, frame_index=None, num_ref_latents=None):
+        key_name = '.'.join([str(i) for i in grid_size]) + f"-{str(frame_index)}-{str(num_ref_latents)}"
+        if key_name not in self.freqs_dict:
+            self.register_grid_size(grid_size, key_name, frame_index, num_ref_latents)
+
+        cache_key = (
+            self.head_dim,
+            tuple(self.cp_split_hw or ()),
+            key_name,
+            device.type,
+            device.index,
+        )
+        cached = self._gpu_cos_sin_cache.get(cache_key)
+        if cached is None:
+            # Keep the original FP32 path exactly; only reuse its immutable result.
+            freqs_cis = self.freqs_dict[key_name].to(device)
+            freqs_cis = freqs_cis.float().to(device)
+            cos, sin = freqs_cis.cos(), freqs_cis.sin()
+            cos = rearrange(cos, 'n d -> 1 1 n d')
+            sin = rearrange(sin, 'n d -> 1 1 n d')
+            cached = (cos, sin)
+            self._gpu_cos_sin_cache[cache_key] = cached
+        return cached
+
     def forward(self, q, k, grid_size, frame_index=None, num_ref_latents=None, token_offset=0):
         """3D RoPE.
 
@@ -113,29 +139,11 @@ class RotaryPositionalEmbedding(nn.Module):
         Returns:
             query and key with the same shape as input.
         """
-        key_name = '.'.join([str(i) for i in grid_size]) + f"-{str(frame_index)}-{str(num_ref_latents)}"
-        if key_name not in self.freqs_dict:
-            self.register_grid_size(grid_size, key_name, frame_index, num_ref_latents)
-
+        if self.prepared is not None and self.prepared[:3] == (grid_size, frame_index, num_ref_latents):
+            cos, sin = self.prepared[3:]
+        else:
+            cos, sin = self.get_cos_sin(grid_size, q.device, frame_index, num_ref_latents)
         q_, k_ = q.float(), k.float()
-        cache_key = (
-            self.head_dim,
-            tuple(self.cp_split_hw or ()),
-            key_name,
-            q.device.type,
-            q.device.index,
-        )
-        cached = self._gpu_cos_sin_cache.get(cache_key)
-        if cached is None:
-            # Keep the original FP32 path exactly; only reuse its immutable result.
-            freqs_cis = self.freqs_dict[key_name].to(q.device)
-            freqs_cis = freqs_cis.float().to(q.device)
-            cos, sin = freqs_cis.cos(), freqs_cis.sin()
-            cos = rearrange(cos, 'n d -> 1 1 n d')
-            sin = rearrange(sin, 'n d -> 1 1 n d')
-            cached = (cos, sin)
-            self._gpu_cos_sin_cache[cache_key] = cached
-        cos, sin = cached
         token_count = q.shape[-2]
         cos = cos[:, :, token_offset:token_offset + token_count]
         sin = sin[:, :, token_offset:token_offset + token_count]

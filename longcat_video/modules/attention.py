@@ -38,6 +38,7 @@ class Attention(nn.Module):
         self.enable_flashattn3 = enable_flashattn3
         self.enable_flashattn2 = enable_flashattn2
         self.enable_xformers = enable_xformers
+        self.enable_sdpa = False # unlike flash-attn, PyTorch's attention doesn't break the graph for torch.compile
         self.enable_bsa = enable_bsa
         self.bsa_params = bsa_params
         self.cp_split_hw = cp_split_hw
@@ -71,6 +72,8 @@ class Attention(nn.Module):
             latent_shape_q = (Tq, H, W)
             latent_shape_k = (Tk, H, W)
             x = flash_attn_bsa_3d(q, k, v, latent_shape_q, latent_shape_k, **self.bsa_params)
+        elif self.enable_sdpa:
+            x = torch.nn.functional.scaled_dot_product_attention(q, k, v, scale=self.scale)
         elif self.enable_flashattn3:
             from flash_attn_interface import flash_attn_func
             q = rearrange(q, "B H S D -> B S H D").contiguous()
@@ -216,6 +219,7 @@ class MultiHeadCrossAttention(nn.Module):
         self.enable_flashattn3 = enable_flashattn3
         self.enable_flashattn2 = enable_flashattn2
         self.enable_xformers = enable_xformers
+        self.enable_sdpa = False # unlike flash-attn, PyTorch's attention doesn't break the graph for torch.compile
 
     def _process_cross_attn(self, x, cond, kv_seqlen):
         B, N, C = x.shape
@@ -227,7 +231,13 @@ class MultiHeadCrossAttention(nn.Module):
 
         q, k = self.q_norm(q), self.k_norm(k)
 
-        if self.enable_flashattn3:
+        if self.enable_sdpa and len(set(kv_seqlen)) == 1:
+            x = torch.nn.functional.scaled_dot_product_attention(
+                q.view(B, N, self.num_heads, self.head_dim).transpose(1, 2),
+                k.view(B, kv_seqlen[0], self.num_heads, self.head_dim).transpose(1, 2),
+                v.view(B, kv_seqlen[0], self.num_heads, self.head_dim).transpose(1, 2),
+            ).transpose(1, 2).reshape(B, N, C)
+        elif self.enable_flashattn3:
             from flash_attn_interface import flash_attn_varlen_func
             x = flash_attn_varlen_func(
                 q=q[0],

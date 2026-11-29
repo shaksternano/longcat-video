@@ -34,11 +34,18 @@ def _sampling(p: dict) -> dict:
                 negative_prompt=p.get("negative_prompt") or BASE_NEGATIVE_PROMPT)
 
 
+def _enable_lora(dit, key: str) -> None:
+    if dit.merge_loras:
+        dit.enable_merged_lora(key)
+    else:
+        dit.enable_loras([key])
+
+
 @contextmanager
 def _stage1_loras(pipe, use_distill: bool):
     try:
         if use_distill:
-            pipe.dit.enable_loras(["cfg_step_lora"])
+            _enable_lora(pipe.dit, "cfg_step_lora")
         yield
     finally:
         pipe.dit.disable_all_loras()
@@ -47,7 +54,7 @@ def _stage1_loras(pipe, use_distill: bool):
 @contextmanager
 def _refine_loras(pipe):
     try:
-        pipe.dit.enable_loras(["refinement_lora"])
+        _enable_lora(pipe.dit, "refinement_lora")
         pipe.dit.enable_bsa()
         yield
     finally:

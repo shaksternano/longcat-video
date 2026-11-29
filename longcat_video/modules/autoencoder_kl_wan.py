@@ -167,6 +167,24 @@ class WanCausalConv3d(nn.Conv3d):
         self.padding = (0, 0, 0)
         self.fuse_spatial_padding = False
         self.keep_cache_views = False
+        self.use_conv2d = False
+
+    def _conv2d_forward(self, x, spatial_padding):
+        """The same convolution computed by conv2d, with the temporal taps stacked as channels."""
+        B, C, T, H, W = x.shape
+        kt, kh, kw = self.weight.shape[2:]
+        starts = range(0, T - kt + 1, self.stride[0])
+        x = x.transpose(1, 2)  # [B, T, C, H, W]
+        if kt > 1 or self.stride[0] > 1:
+            if self.stride[0] == 1:
+                taps = [x[:, i:i + len(starts)] for i in range(kt)]
+            else:
+                taps = [x[:, [s + i for s in starts]] for i in range(kt)]
+            x = torch.cat(taps, dim=2)  # [B, T_out, kt * C, H, W]
+        x = x.reshape(B * len(starts), kt * C, H, W)
+        weight = self.weight.transpose(1, 2).reshape(self.weight.shape[0], kt * C, kh, kw)
+        x = F.conv2d(x, weight, self.bias, self.stride[1:], spatial_padding)
+        return x.reshape(B, len(starts), *x.shape[1:]).transpose(1, 2)
 
     def forward(self, x, cache_x=None):
         padding = list(self._padding)
@@ -182,6 +200,8 @@ class WanCausalConv3d(nn.Conv3d):
             and padding[0] == padding[1]
             and padding[2] == padding[3]
         ):
+            if self.use_conv2d:
+                return self._conv2d_forward(x, (padding[2], padding[0]))
             return F.conv3d(
                 x,
                 self.weight,
@@ -193,6 +213,8 @@ class WanCausalConv3d(nn.Conv3d):
             )
 
         x = F.pad(x, padding)
+        if self.use_conv2d:
+            return self._conv2d_forward(x, 0)
         return super().forward(x)
 
 
@@ -1169,6 +1191,16 @@ class AutoencoderKLWan(ModelMixin, ConfigMixin, FromOriginalModelMixin):
         decoding in one step.
         """
         self.use_slicing = False
+
+    def enable_conv2d(self) -> None:
+        """Compute the causal 3D convolutions with conv2d.
+
+        Faster in bf16 where PyTorch has no cuDNN conv3d and falls back to a slow native kernel
+        (PyTorch 2.9 with cuDNN 9.13, for example). The result only differs by rounding.
+        """
+        for module in self.modules():
+            if isinstance(module, WanCausalConv3d) and module.groups == 1 and module.dilation == (1, 1, 1):
+                module.use_conv2d = True
 
     def enable_decoder_fused_padding(self) -> None:
         for module in self.decoder.modules():

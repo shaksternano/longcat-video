@@ -282,7 +282,9 @@ Options:
 
 **Prompt enhancement:** with "Enhance prompt with an LLM" on (the default), an LLM rewrites your prompt into a more detailed one before generating. Set the LLM up under Settings: the base URL of any OpenAI-compatible API (Ollama, llama.cpp, vLLM, LM Studio, OpenRouter and others), an optional API key, and a model from the list the API reports. Per job you can also send the reference image (on by default; for video continuation, the last frame) and the audio (off by default; needs a model with audio input). Your original prompt is kept with the job. A failed request is retried up to 3 times; if the LLM still can't be reached, the job continues with your prompt as written. The API key is stored in `settings.json` in the output folder; `LONGCAT_LLM_API_KEY` works too.
 
-Only one model family stays loaded at a time, so switching between base and avatar modes, or changing an avatar's distillation settings, reloads the weights. Tests: `python -m pytest webui/tests`.
+Only one model family stays loaded at a time, so switching between base and avatar modes, or changing an avatar's distillation settings, reloads the weights; the text encoder and VAE stay loaded. Tests: `python -m pytest webui/tests`.
+
+**Speed:** the web UI merges LoRAs into the weights and compiles the transformer blocks when at least 50 GB of GPU memory is still free after loading the model, and INT8 is off; otherwise the LoRAs run unmerged and the model uncompiled. The first denoising step with a new video size takes longer because it compiles. The compiled code is cached on disk, so later runs compile faster. On an NVIDIA DGX Spark (detected automatically) the web UI also loads weights in a way that suits its unified memory, and runs the VAE's 3D convolutions as 2D ones, because PyTorch 2.9 has no fast bf16 `conv3d` there.
 
 ### Run Streamlit
 

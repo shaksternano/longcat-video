@@ -12,7 +12,7 @@ from diffusers.models.modeling_utils import ModelMixin
 
 from safetensors.torch import load_file
 
-from ..lora_utils import create_lora_network
+from ..lora_utils import create_lora_network, merged_lora_weights, swap_lora_weights
 from ...context_parallel import context_parallel_util
 from ..attention import MultiHeadCrossAttention
 from ..blocks import TimestepEmbedder, CaptionEmbedder, PatchEmbed3D, FeedForwardSwiGLU, FinalLayer_FP32, LayerNorm_FP32, modulate_fp32
@@ -292,6 +292,7 @@ class LongCatVideoAvatarTransformer3DModel(
         self.active_loras = []
         self.lora_mix_config = None
         self._lora_mix_active = None
+        self._lora_mix_weights = None
     
     def load_lora(self, lora_path, lora_key, multiplier=1.0, lora_network_dim=128, lora_network_alpha=64):
         lora_network_state_dict_loaded = load_file(lora_path, device="cpu")
@@ -369,13 +370,45 @@ class LongCatVideoAvatarTransformer3DModel(
         self._lora_mix_active = None
         self.set_lora_mix_step(0)
 
+    def enable_merged_lora_mix(self, dmd_key, opsd_key, mix_alpha, mix_steps):
+        """Like enable_lora_mix, but merges the LoRAs into two sets of weights that are swapped between steps.
+
+        Faster than running the LoRAs, and frees them, but holds a second copy of most of the weights.
+        """
+        if not 0.0 <= mix_alpha <= 1.0:
+            raise ValueError(f"mix_alpha must be in [0, 1], got {mix_alpha}")
+        missing_keys = [key for key in (dmd_key, opsd_key) if key not in self.lora_dict]
+        if missing_keys:
+            raise KeyError(f"LoRA keys not loaded: {missing_keys}")
+        self.disable_all_loras()
+        dmd, opsd = self.lora_dict[dmd_key], self.lora_dict[opsd_key]
+        # both networks in both calls, so that the sets cover the same modules
+        opsd_only = merged_lora_weights(self, [(dmd, 0.0), (opsd, 1.0)])
+        mixed = merged_lora_weights(self, [(dmd, mix_alpha), (opsd, 1.0 - mix_alpha)], in_place=True)
+        self._lora_mix_weights = {True: mixed, False: opsd_only}
+        del self.lora_dict[dmd_key], self.lora_dict[opsd_key]
+        self.lora_mix_config = {
+            "dmd_key": dmd_key,
+            "opsd_key": opsd_key,
+            "mix_alpha": mix_alpha,
+            "mix_steps": mix_steps,
+        }
+        self._lora_mix_active = None
+        self.set_lora_mix_step(0)
+
     def set_lora_mix_step(self, step_index):
+        """Use the LoRA weights of this denoising step. Returns True if they changed."""
         if self.lora_mix_config is None:
-            return
+            return False
 
         is_mixed = step_index < self.lora_mix_config["mix_steps"]
         if is_mixed == self._lora_mix_active:
-            return
+            return False
+
+        if self._lora_mix_weights is not None:
+            swap_lora_weights(self, self._lora_mix_weights[is_mixed])
+            self._lora_mix_active = is_mixed
+            return True
 
         dmd_network = self.lora_dict[self.lora_mix_config["dmd_key"]]
         opsd_network = self.lora_dict[self.lora_mix_config["opsd_key"]]
@@ -388,6 +421,7 @@ class LongCatVideoAvatarTransformer3DModel(
         opsd_network.set_multiplier(opsd_multiplier)
         opsd_network.set_use_lora(opsd_multiplier != 0.0)
         self._lora_mix_active = is_mixed
+        return True
 
     def enable_loras(self, lora_key_list=[]):
         self.disable_all_loras()
@@ -449,6 +483,12 @@ class LongCatVideoAvatarTransformer3DModel(
                 lora.to("cpu")
         
         self.active_loras.clear()
+
+    def enable_sdpa(self):
+        """Use PyTorch's attention instead of flash-attn, for torch.compile."""
+        for module in self.modules():
+            if hasattr(module, "enable_sdpa"):
+                module.enable_sdpa = True
 
     def enable_bsa(self,):
         for block in self.blocks:
@@ -560,6 +600,18 @@ class LongCatVideoAvatarTransformer3DModel(
             hidden_states = rearrange(hidden_states, "B (T H W) C -> B T H W C", T=N_t, H=N_h, W=N_w)
             hidden_states = context_parallel_util.split_cp_2d(hidden_states, seq_dim_hw=(2, 3), split_hw=self.cp_split_hw)
             hidden_states = rearrange(hidden_states, "B T H W C -> B (T H W) C")
+
+        # RoPE tables, shared by the blocks
+        grid_size = (N_t, N_h, N_w)
+        if kv_cache_dict and num_cond_latents:
+            grid_size = (N_t + num_cond_latents, N_h, N_w)
+        prepared = self.blocks[0].attn.rope_3d.prepared
+        key = (grid_size, ref_img_index, num_ref_latents)
+        if prepared is None or prepared[:3] != key or prepared[3].device != hidden_states.device:
+            prepared = (*key, *self.blocks[0].attn.rope_3d.get_cos_sin(
+                grid_size, hidden_states.device, ref_img_index, num_ref_latents))
+            for block in self.blocks:
+                block.attn.rope_3d.prepared = prepared
 
         # blocks
         kv_cache_dict_ret = {}

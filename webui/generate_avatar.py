@@ -39,7 +39,6 @@ class _Settings:
             self.steps, self.text_cfg, self.audio_cfg = 8, 1.0, 1.0
         self.fps, self.audio_stride = (25, 1) if self.model_type == "avatar-v1.5" else (16, 2)
         self.segments = max(1, int(p["num_segments"]))
-        self.use_kv_cache = int(p.get("mix_steps", 0)) == 0
         self.duration = avatar_seconds(p)
         self.height, self.width = (480, 832) if p["resolution"] == "480p" else (768, 1280)
 
@@ -114,7 +113,7 @@ def _generate(ctx: JobContext, pipe, s: _Settings, embs_for, audio_track, image=
         start += s.audio_stride * (NUM_FRAMES - NUM_COND)
         out, latent = pipe.generate_avc(
             video=current, video_latent=latent, height=height, width=width, num_cond_frames=NUM_COND,
-            use_kv_cache=s.use_kv_cache, offload_kv_cache=False, enhance_hf=not s.use_distill,
+            use_kv_cache=True, offload_kv_cache=False, enhance_hf=not s.use_distill,
             audio_emb=embs_for(start), ref_latent=ref_latent, ref_img_index=p.get("ref_img_index", 10),
             mask_frame_range=p.get("mask_frame_range", 0), **mask_kw, **common)
         new = to_uint8(out[0])

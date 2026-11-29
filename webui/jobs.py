@@ -21,6 +21,7 @@ from .estimate import JOB_ALPHA, Timings, blend, measure
 log = logging.getLogger("webui")
 
 ACTIVE = ("queued", "running")
+SECRET_KEYS = ("llm_api_key",)
 
 
 @dataclass
@@ -55,21 +56,53 @@ class JobStore:
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
         self.jobs: dict[str, Job] = {}
+        self._migrate_secrets()
         self._load()
 
     # -- server settings (changed from the UI, kept across restarts) -----------
     def settings(self) -> dict:
-        try:
-            return json.loads((self.root / "settings.json").read_text())
-        except (OSError, ValueError):
-            return {}
+        return self._read_json("settings.json")
 
     def save_settings(self, **values) -> None:
         with self.lock:
-            data = {**self.settings(), **values}
-            tmp = self.root / "settings.json.tmp"
-            tmp.write_text(json.dumps(data, indent=2))
-            os.replace(tmp, self.root / "settings.json")
+            self._write_json("settings.json", {**self.settings(), **values})
+
+    # -- secrets, in their own file that only the owner can read ----------------
+    def secrets(self) -> dict:
+        return self._read_json("secrets.json")
+
+    def save_secrets(self, **values: str) -> None:
+        """Save secrets; an empty value removes that secret."""
+        with self.lock:
+            data = {k: v for k, v in {**self.secrets(), **values}.items() if v}
+            self._write_json("secrets.json", data, mode=0o600)
+
+    def llm_settings(self) -> dict:
+        return {**self.settings(), **self.secrets()}
+
+    def _migrate_secrets(self) -> None:
+        """Move secrets that older versions kept in settings.json."""
+        data = self.settings()
+        found = {k: data.pop(k) for k in SECRET_KEYS if k in data}
+        if not found:
+            return
+        kept = {k: v for k, v in found.items() if v}
+        if kept:
+            self.save_secrets(**kept)  # written before it's removed from the other file
+        self._write_json("settings.json", data)
+
+    def _read_json(self, name: str) -> dict:
+        try:
+            return json.loads((self.root / name).read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def _write_json(self, name: str, data: dict, mode: int = 0o666) -> None:
+        tmp = self.root / f"{name}.tmp"
+        tmp.unlink(missing_ok=True)  # a leftover file would keep its old permissions
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "w") as f:
+            f.write(json.dumps(data, indent=2))
+        os.replace(tmp, self.root / name)
 
     def _load(self) -> None:
         for d in sorted(self.root.iterdir()):
@@ -333,7 +366,7 @@ class Worker(threading.Thread):
         job = ctx.job
         ctx.set_stages(plan(job.mode, job.params))
         ctx.stage(ENHANCE)
-        cfg = pe.config_from_settings(self.store.settings())
+        cfg = pe.config_from_settings(self.store.llm_settings())
         empty = "prompt" in job.params and not job.params["prompt"].strip()
         if not cfg.configured:
             if empty:

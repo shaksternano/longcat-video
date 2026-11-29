@@ -16,7 +16,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 
 from .estimate import remaining_for, running_estimate
-from .jobs import Job, JobStore, Worker, new_job_id
+from .jobs import SECRET_KEYS, Job, JobStore, Worker, new_job_id
 from .media import audio_duration
 from .plans import model_id, plan, resolve_length
 from .spec import Mode, ValidationError, validate
@@ -92,7 +92,7 @@ def create_app(store: JobStore, worker: Worker, modes: list[Mode]) -> FastAPI:
                 "unload_after_min": worker.unload_after / 60 or None}
 
     def public_settings() -> dict:
-        saved = store.settings()
+        saved = store.llm_settings()
         return {
             "unload_after_min": (worker.unload_after / 60) or None,
             "llm_url": saved.get("llm_url", ""),
@@ -136,7 +136,11 @@ def create_app(store: JobStore, worker: Worker, modes: list[Mode]) -> FastAPI:
             raise HTTPException(422, "The API URL must start with http:// or https://")
         if "unload_after_min" in changes:
             worker.unload_after = changes["unload_after_min"] * 60
-        store.save_settings(**changes)
+        secret = {k: changes.pop(k) for k in SECRET_KEYS if k in changes}
+        if secret:
+            store.save_secrets(**secret)
+        if changes:
+            store.save_settings(**changes)
         return public_settings()
 
     @app.post("/api/llm/models")
@@ -146,7 +150,7 @@ def create_app(store: JobStore, worker: Worker, modes: list[Mode]) -> FastAPI:
         from .prompt_enhance import EnhanceError, LLMConfig, config_from_settings, list_models
 
         body = await request.json()
-        saved = config_from_settings(store.settings())
+        saved = config_from_settings(store.llm_settings())
         key = body.get("api_key")
         cfg = LLMConfig(url=str(body.get("url") or saved.url).strip().rstrip("/"), model="",
                         api_key=key if isinstance(key, str) and key else saved.api_key)
@@ -206,7 +210,7 @@ def create_app(store: JobStore, worker: Worker, modes: list[Mode]) -> FastAPI:
         if mode.prompt_from_media and not params.get("prompt"):
             from .prompt_enhance import config_from_settings
 
-            if not config_from_settings(store.settings()).configured:
+            if not config_from_settings(store.llm_settings()).configured:
                 return JSONResponse({"detail": "Prompt is required: no LLM is set up in Settings to write one"},
                                     status_code=422)
 

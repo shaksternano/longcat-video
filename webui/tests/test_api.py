@@ -409,9 +409,21 @@ def test_llm_settings_never_return_the_key(tmp_path):
     s = client.get("/api/settings").json()
     assert s["llm_url"] == "http://llm.local/v1" and s["llm_model"] == "gemma-4" and s["llm_has_key"] is True
     assert "sk-test" not in json.dumps(s)
-    assert store.settings()["llm_api_key"] == "sk-test"
+    assert "sk-test" not in (tmp_path / "settings.json").read_text()
+    assert json.loads((tmp_path / "secrets.json").read_text()) == {"llm_api_key": "sk-test"}
+    assert (tmp_path / "secrets.json").stat().st_mode & 0o777 == 0o600
     assert client.post("/api/settings", json={"llm_url": "ftp://x"}).status_code == 422
     assert client.post("/api/settings", json={"llm_api_key": ""}).json()["llm_has_key"] is False
+    assert store.secrets() == {}
+
+
+def test_key_in_settings_file_moves_to_secrets_file(tmp_path):
+    (tmp_path / "settings.json").write_text(json.dumps({"llm_url": "http://llm.local/v1", "llm_api_key": "sk-old"}))
+    store = JobStore(tmp_path)
+    assert store.settings() == {"llm_url": "http://llm.local/v1"}
+    assert store.secrets() == {"llm_api_key": "sk-old"}
+    assert (tmp_path / "secrets.json").stat().st_mode & 0o777 == 0o600
+    assert JobStore(tmp_path).llm_settings()["llm_api_key"] == "sk-old"
 
 
 def test_llm_model_list(tmp_path):

@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 ALPHA = 0.3  # weight of the newest measurement in the running average
+JOB_ALPHA = 0.5  # the same, within one job
 
 
 # Rough seconds per denoising step for a 93-frame 832x480 pass, and for the fixed work around the steps.
@@ -52,6 +53,20 @@ def default_timing(kind: str) -> dict:
     return {"sps": BASE_STEP * size ** 1.3 * passes, "overhead": BASE_OVERHEAD * size, "ratio": 1.0, "n": 0}
 
 
+def measure(duration: float, steps: int, sec_per_step: float | None, planned_steps: int = 0) -> dict:
+    """Timing of one finished stage, see Timings.record()."""
+    sps = sec_per_step if steps and sec_per_step else (duration / steps if steps else 0.0)
+    return {"sps": sps, "overhead": max(0.0, duration - sps * steps),
+            "ratio": steps / planned_steps if steps and planned_steps else 1.0}
+
+
+def blend(old: dict | None, new: dict, alpha: float) -> dict:
+    """Running average of two timings. ``new`` alone if there is no old one."""
+    if not old:
+        return dict(new)
+    return {k: old.get(k, 1.0) + alpha * (v - old.get(k, 1.0)) for k, v in new.items()}
+
+
 class Timings:
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -69,16 +84,10 @@ class Timings:
         """
         if duration <= 0:
             return
-        sps = sec_per_step if steps and sec_per_step else (duration / steps if steps else 0.0)
-        overhead = max(0.0, duration - sps * steps)
-        ratio = steps / planned_steps if steps and planned_steps else 1.0
+        new = measure(duration, steps, sec_per_step, planned_steps)
         with self.lock:
             old = self.data.get(kind)
-            if old:
-                sps = old["sps"] + ALPHA * (sps - old["sps"])
-                overhead = old["overhead"] + ALPHA * (overhead - old["overhead"])
-                ratio = old.get("ratio", 1.0) + ALPHA * (ratio - old.get("ratio", 1.0))
-            self.data[kind] = {"sps": sps, "overhead": overhead, "ratio": ratio, "n": (old or {}).get("n", 0) + 1}
+            self.data[kind] = {**blend(old, new, ALPHA), "n": (old or {}).get("n", 0) + 1}
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps(self.data, indent=2))
             os.replace(tmp, self.path)
@@ -112,6 +121,31 @@ class Timings:
         t = self.lookup(kind)
         return t["sps"] * steps * t.get("ratio", 1.0) + t["overhead"]
 
+    def for_job(self, progress: dict) -> "JobTimings":
+        return JobTimings(self, progress)
+
+
+class JobTimings:
+    """The timings as one running job sees them: what it measured itself counts before the saved averages.
+
+    So the estimate is right even if this run is much faster or slower than earlier ones.
+    """
+
+    stage = Timings.stage
+
+    def __init__(self, timings: Timings, progress: dict):
+        self.timings = timings
+        self.own = dict(progress.get("measured") or {})
+        plan, idx = progress.get("plan") or [], progress.get("stage", -1)
+        kind = plan[idx]["kind"] if 0 <= idx < len(plan) else ""
+        # The first stage of a kind has nothing finished to go by, but has a live speed after a few steps.
+        # The first step doesn't count: it may be slow, for example while compiling.
+        if kind and kind not in self.own and progress.get("step", 0) >= 2 and progress.get("sec_per_step"):
+            self.own[kind] = {**timings.lookup(kind), "sps": progress["sec_per_step"]}
+
+    def lookup(self, kind: str) -> dict:
+        return self.own.get(kind) or self.timings.lookup(kind)
+
 
 def running_remaining(progress: dict, timings: Timings, now: float | None = None) -> float | None:
     """Seconds left for a running job, from its progress dict. None while unknown."""
@@ -125,6 +159,7 @@ def running_estimate(progress: dict, timings: Timings, now: float | None = None,
     ``skip_load`` says the job's model is already loaded, so a load stage takes no time.
     """
     now = now or time.time()
+    timings = timings.for_job(progress)
     plan = progress.get("plan") or []
     idx = progress.get("stage", 0)
     if idx < 0:  # set up but no stage started yet
@@ -148,6 +183,6 @@ def running_estimate(progress: dict, timings: Timings, now: float | None = None,
     return left, left + remaining_for(plan[idx + 1:], timings, skip_load)
 
 
-def remaining_for(stages: list[dict], timings: Timings, skip_load: bool = False) -> float:
+def remaining_for(stages: list[dict], timings: "Timings | JobTimings", skip_load: bool = False) -> float:
     return sum(timings.stage(s["kind"], s["steps"]) for s in stages
                if not (skip_load and s["kind"].startswith("load:")))

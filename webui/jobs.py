@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Callable, Protocol
 
 from . import progress
-from .estimate import Timings
+from .estimate import JOB_ALPHA, Timings, blend, measure
 
 log = logging.getLogger("webui")
 
@@ -194,6 +194,9 @@ class JobContext:
         if steps and self._first_step is not None and len(self._step_times) >= 2:
             sps = (self._step_times[-1] - self._first_step) / max(1, p.get("step", 0))
         self.timings.record(kind, duration, steps, sps, planned_steps=plan[idx]["steps"])
+        new = measure(duration, steps, sps, plan[idx]["steps"])
+        measured = p.get("measured") or {}
+        p["measured"] = {**measured, kind: blend(measured.get(kind), new, JOB_ALPHA)}
 
     def detail(self, text: str) -> None:
         self.job.progress["detail"] = text

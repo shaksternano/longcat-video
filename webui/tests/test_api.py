@@ -809,3 +809,56 @@ def test_cancel_stops_the_retries(tmp_path, monkeypatch):
     assert wait(client, job["id"], timeout=2)["status"] == "cancelled"
     time.sleep(1.2)
     assert len(calls) == 1
+
+
+def _segment_progress(stage, step, sps, measured=None):
+    kind = "avatar:avatar-v1.6:480p:distill:cont"
+    plan = [{"label": f"Segment {i}", "kind": kind, "steps": 8} for i in range(10)]
+    return {"plan": plan, "stage": stage, "step": step, "steps": 8, "sec_per_step": sps, "stage_started": 0,
+            "step_at": 1000.0, "measured": measured or {}}
+
+
+def _slow_timings(tmp_path):
+    from webui.estimate import Timings
+
+    t = Timings(tmp_path / "t.json")
+    for _ in range(25):  # earlier runs: 60 s per step
+        t.record("avatar:avatar-v1.6:480p:distill:cont", 520, 8, 60.0, 8)
+    return t
+
+
+def test_estimate_uses_the_jobs_own_speed(tmp_path):
+    from webui.estimate import running_estimate
+
+    t = _slow_timings(tmp_path)
+    kind = "avatar:avatar-v1.6:480p:distill:cont"
+    done = {kind: {"sps": 28.0, "overhead": 40.0, "ratio": 1.0}}
+    stage, total = running_estimate(_segment_progress(1, 4, 28.0, done), t, now=1000.0)
+    assert total - stage == pytest.approx(8 * (8 * 28 + 40))  # eight segments still to start
+    # Before a segment has finished, the live speed counts, but not the first step alone.
+    stage, total = running_estimate(_segment_progress(1, 4, 28.0), t, now=1000.0)
+    assert total - stage == pytest.approx(8 * (8 * 28 + 40))
+    stage, total = running_estimate(_segment_progress(1, 1, 28.0), t, now=1000.0)
+    assert total - stage == pytest.approx(8 * 520)
+    assert t.get(kind)["sps"] == pytest.approx(60)  # the saved average is left as it was
+
+
+def test_finished_stages_are_measured_for_the_job(tmp_path, monkeypatch):
+    from webui import jobs
+    from webui.estimate import Timings
+
+    clock = [1000.0]
+    monkeypatch.setattr(jobs.time, "time", lambda: clock[0])
+    store = JobStore(tmp_path)
+    job = jobs.Job(id="j", mode="avatar_single", params={}, inputs={})
+    store.add(job)
+    ctx = jobs.JobContext(job, store, Timings(tmp_path / "t.json"))
+    ctx.set_stages([{"label": x, "kind": "avatar:k:480p", "steps": 2} for x in ("a", "b", "c")])
+    for label, sps in (("a", 10.0), ("b", 20.0)):
+        ctx.stage(label)
+        for step in range(3):
+            ctx.on_step(step, 2)
+            clock[0] += sps if step < 2 else 5.0
+    ctx.stage("c")
+    own = job.progress["measured"]["avatar:k:480p"]
+    assert own["sps"] == pytest.approx(15.0) and own["overhead"] == pytest.approx(5.0)
